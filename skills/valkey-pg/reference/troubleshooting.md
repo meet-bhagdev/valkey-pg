@@ -5,12 +5,22 @@
 | Message | Cause | Fix |
 |---|---|---|
 | `uses default parameter group default.postgresNN, which can't be modified` | The primary uses a default DB parameter group | See [The primary uses a default parameter group](#the-primary-uses-a-default-parameter-group) |
+| `uses default DB cluster parameter group default.aurora-postgresqlNN, which can't be modified` | The Aurora cluster uses a default DB cluster parameter group | See [The primary uses a default parameter group](#the-primary-uses-a-default-parameter-group), Aurora variant |
+| `no RDS DB instance or Aurora DB cluster named <id> in this region` | `--source` names nothing in this region | Check the identifier and `--region`. For a database outside RDS and Aurora, use `--upstream` |
+| `belongs to Multi-AZ DB cluster` | The source is an RDS Multi-AZ DB cluster, which `--source` doesn't manage | Turn on `rds.logical_replication` in its DB cluster parameter group yourself (with approval for the reboot), then use `--upstream` with the writer endpoint and `--upstream-ca` with the [RDS CA bundle](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem) |
+| `--db is required: cluster <id> has no DatabaseName` | The Aurora cluster was created without a database name | Pass `--db`. Every cluster has `postgres` |
+| `is too old: valkey-pg needs 14 or later` | PostgreSQL 13 or older | Upgrade the engine first |
+| `has no writer instance` | A secondary cluster of an Aurora global database | Use the primary cluster |
+| `security group <sg> is in <vpc>, but --subnet-id <subnet> is in <vpc>` | With `--upstream`, every security group must be in the VPC of `--subnet-id` | Pick a subnet in the database's VPC, or omit `--source-sg` and add the rule yourself |
+| `--client-sg is required with --upstream unless --source-sg is given` | valkey-pg can't tell who your clients are | Name the app security groups, or pass `--source-sg` so valkey-pg reads them from its rules |
+| `--upstream-ca <file>: contains a PRIVATE KEY block` | The file holds a key, not only CA certificates | Pass the CA certificate bundle only. Never upload a key |
 | `the primary needs a reboot: re-run with --allow-reboot to approve it, or without --yes to be asked` | `--yes` alone never approves a reboot | Show the user the reboot impact. After they approve, re-run with `--yes --allow-reboot` |
 | `InvalidDBInstanceState ... has state: modifying` | A parameter change briefly put the instance in `modifying` | Current versions wait for `available` before rebooting. Re-run; every step is safe to repeat up to the security groups |
 | `... is itself a read replica` | `--source` points at a replica | Use the primary's identifier |
 | `--db-secret-arn is required` | The instance has no RDS-managed master secret | Pass a Secrets Manager secret with `username` and `password` |
 | `a replica named <name> already exists or was partly created` | A previous `add` with the same `--name` left resources | `valkey-pg remove --name <name>`, then add again, or pick a new name |
 | `proxy did not become ready; last logs:` | The proxy host could not start the change stream | Read the logs it prints and match them in the next table |
+| `proxy did not become ready: <fix>` | The change stream found a problem on the database that retrying can't fix | Do what the message says, as listed in [Change stream blockers](#change-stream-blockers). The proxy keeps retrying, so `valkey-pg status` shows `ready` once it is fixed. Or `valkey-pg remove` to undo everything |
 
 ### The primary uses a default parameter group
 
@@ -28,15 +38,46 @@ aws rds reboot-db-instance --db-instance-identifier <id>
 
 Use the family that matches the engine, such as `default.postgres17`. Set the parameter before you attach the group. One reboot then applies both, and `valkey-pg add` finds logical replication on and doesn't reboot again. `--apply-immediately` also applies any other pending modifications on the instance, so check `PendingModifiedValues` in `describe-db-instances` first.
 
+For Aurora, the parameter lives in the DB cluster parameter group and the reboot is of the writer instance. Get approval before the last two commands here too.
+
+```bash
+aws rds copy-db-cluster-parameter-group --source-db-cluster-parameter-group-identifier default.aurora-postgresql16 \
+  --target-db-cluster-parameter-group-identifier <cluster>-apg16 --target-db-cluster-parameter-group-description "<cluster> with logical replication"
+aws rds modify-db-cluster-parameter-group --db-cluster-parameter-group-name <cluster>-apg16 \
+  --parameters "ParameterName=rds.logical_replication,ParameterValue=1,ApplyMethod=pending-reboot"
+# after approval
+aws rds modify-db-cluster --db-cluster-identifier <cluster> --db-cluster-parameter-group-name <cluster>-apg16 --apply-immediately
+aws rds reboot-db-instance --db-instance-identifier <writer-instance>
+```
+
+Then wait until the writer's `DBClusterParameterGroupStatus` in `describe-db-clusters` reads `in-sync`.
+
 ## Proxy log errors (`journalctl -u valkey-pg` on the proxy host)
 
 | Log | Cause | Fix |
 |---|---|---|
-| `create publication (needs rds.logical_replication=1 ...)` | Logical replication is off, or the role lacks CREATE on the database | Confirm the parameter is `1` and in sync (rebooted); use the master role or grant CREATE |
+| `cdc stream can't start ... "blocker":"<name>"` | A problem on the database that retrying can't fix | See [Change stream blockers](#change-stream-blockers). The log line ends with the fix |
+| `create publication (needs CREATE on the database)` | The role lacks CREATE on the database | Use the master role, or `GRANT CREATE ON DATABASE <db> TO <role>` |
 | `cannot add table to publication; it will not be cached` | The role does not own the table | Ignore if the table needn't be cached, or have the owner `ALTER PUBLICATION valkey_pg_<replica name> ADD TABLE ...` |
-| `DDL event trigger not installed` | The role can't create event triggers | Caching still works, but after a schema change made directly on the primary, old cached results can be served until their TTL (default 10 min). Grant the role event-trigger rights (rds_superuser) or restart valkey-pg after DDL |
+| `DDL event trigger not installed` | The role can't create event triggers, which takes superuser (rds_superuser on RDS and Aurora) | Caching still works, but after a schema change made directly on the primary, old cached results can be served until their TTL (default 10 min). Use a superuser role, or restart valkey-pg after DDL. `valkey-pg add` says so in its `Schema` line |
 | `cdc stream stopped; cache bypassed until it reconnects` | The replication connection dropped | Transient errors reconnect on their own. A repeat every few seconds means the primary is overloaded or the network drops idle connections |
 | `table lost its primary key but could not be removed from the publication` | A published table lost its replica identity and valkey-pg couldn't unpublish it | Urgent: UPDATE/DELETE on that table fail until it is removed. Run `ALTER PUBLICATION valkey_pg_<replica name> DROP TABLE <table>` as the owner |
+
+## Change stream blockers
+
+`valkey-pg status` shows a `blocked` line, the status JSON a `cdc_blocker` field, and `valkey-pg add` stops at step 8 with the fix, when the change stream can't start for one of these reasons. Reads all go to the primary until it is fixed.
+
+| Blocker | Cause | Fix |
+|---|---|---|
+| `wal_level` | Logical replication is off | Set `wal_level=logical` and restart PostgreSQL. On RDS and Aurora set `rds.logical_replication=1` and reboot (the writer, on Aurora). On Lakebase, turn on logical replication for the project. Each needs the user's approval, since the database restarts |
+| `pg_version` | PostgreSQL 13 or older | Upgrade to 14 or later |
+| `replication_privilege` | The role can't open a replication connection | `ALTER ROLE <role> REPLICATION` as a superuser. On RDS and Aurora, `GRANT rds_replication TO <role>` |
+| `create_privilege` | The role can't create the publication | `GRANT CREATE ON DATABASE <db> TO <role>` |
+| `auth` | The database rejected the role or password, or `pg_hba.conf` doesn't admit the proxy host | Check the secret's `username` and `password`, and the database's access rules for the proxy's address |
+| `tls` | The certificate didn't verify with verify-full | Pass the CA that signed it with `--upstream-ca`, or `system` for a public CA, and use a host name the certificate names. Never turn verification off |
+| `database` | `--db` doesn't exist on the database | Re-add with the right `--db` |
+| `replication_slots` | No free replication slot or WAL sender | Raise `max_replication_slots` and `max_wal_senders`. Each valkey-pg proxy holds one of each while connected |
+| `unreachable` | The proxy host can't reach the database | Allow TCP to the database's port from the proxy security group, or from the subnet's NAT address for a database on a public endpoint. Check DNS and routes. `valkey-pg add` waits 10 minutes for this one before it stops |
 
 ## Bypass reasons in `valkey-pg status`
 
