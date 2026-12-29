@@ -172,7 +172,7 @@ func cmdAdd(args []string) error {
 	if o.upstream != "" {
 		fmt.Printf("\nAdding Valkey read replica \033[1m%s\033[0m to PostgreSQL primary \033[1m%s\033[0m (%s)\n\n", o.name, o.upstream, c.region)
 	} else {
-		fmt.Printf("\nAdding Valkey read replica \033[1m%s\033[0m to RDS primary \033[1m%s\033[0m (%s)\n\n", o.name, o.source, c.region)
+		fmt.Printf("\nAdding Valkey read replica \033[1m%s\033[0m to \033[1m%s\033[0m (%s)\n\n", o.name, o.source, c.region) // RDS instance or Aurora cluster: step 1 says which
 	}
 	if o.bucket != "" {
 		if err := check("--artifact-bucket", o.bucket, bucketRe); err != nil {

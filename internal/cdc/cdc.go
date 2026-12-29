@@ -317,6 +317,9 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	defer meta.Close(context.Background()) // runs last: after cancel and loops.Wait below
 	defer loops.Wait()
 	defer cancel()
+	if err := r.checkPrimary(ctx, meta); err != nil {
+		return err
+	}
 	if err := checkServer(ctx, meta); err != nil {
 		return err
 	}
@@ -364,10 +367,11 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	// New epoch: nothing cached before this slot existed is ever read again.
 	r.St.applied.Store(uint64(startLSN))
 	r.St.tables.Range(func(_, v any) bool { v.(*tableGen).pendingFrom.Store(0); return true })
-	r.St.epoch.Store(randomEpoch())
+	epoch := randomEpoch()
+	r.St.epoch.Store(epoch)
 	r.St.setBlocker("")
 	r.St.ready.Store(true)
-	r.Log.Info("cdc streaming", "slot", slot, "start_lsn", startLSN.String(), "publication", r.Pub)
+	r.Log.Info("cdc streaming", "slot", slot, "start_lsn", startLSN.String(), "publication", r.Pub, "epoch", fmt.Sprintf("%016x", epoch))
 
 	loops.Add(1)
 	go func() { defer loops.Done(); r.catalogLoop(ctx, meta) }()
@@ -513,6 +517,26 @@ func (r *Runner) onDDL() {
 	}
 }
 
+// ErrReadOnlyUpstream means the change stream reached a standby. Run retries.
+var ErrReadOnlyUpstream = errors.New("upstream is read-only (a standby, an Aurora reader, or the old primary during a failover); the change stream needs the primary")
+
+// checkPrimary fails fast when the upstream is a standby. After a failover, a
+// writer endpoint (an Aurora cluster endpoint, a DNS name in front of a
+// Patroni or Multi-AZ primary) can resolve to the old primary, now read-only,
+// for a few seconds. Without this check the attempt fails later with a
+// misleading error (CREATE PUBLICATION, pg_hba, a missing DDL trigger).
+func (r *Runner) checkPrimary(ctx context.Context, c *pgx.Conn) error {
+	var standby bool
+	if err := c.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&standby); err != nil {
+		return fmt.Errorf("check primary: %w", err)
+	}
+	if standby {
+		r.St.C.Inc("cdc_upstream_read_only")
+		return ErrReadOnlyUpstream
+	}
+	return nil
+}
+
 func (r *Runner) ensurePublication(ctx context.Context, c *pgx.Conn) error {
 	var exists bool
 	if err := c.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)`, r.Pub).Scan(&exists); err != nil {
@@ -567,12 +591,27 @@ func (r *Runner) installDDLTrigger(ctx context.Context, c *pgx.Conn) {
 		 END $$`,
 		`ALTER EVENT TRIGGER valkey_pg_ddl ENABLE ALWAYS`,
 	}
+	// Every valkey-pg replica of this database installs the same trigger, and
+	// after a failover they all reconnect at once. Concurrent CREATE OR
+	// REPLACE FUNCTION fails with "tuple concurrently updated", so take turns,
+	// and install all of it or none of it.
+	tx, err := c.Begin(ctx)
+	if err == nil {
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('valkey_pg_ddl_trigger'))`)
+	}
 	for _, s := range stmts {
-		if _, err := c.Exec(ctx, s); err != nil {
-			r.Log.Warn("DDL event trigger not installed (needs superuser, or rds_superuser on RDS and Aurora); schema changes made directly on the primary rely on TTL", "err", err)
-			r.St.C.Inc("ddl_trigger_missing")
-			return
+		if err != nil {
+			break
 		}
+		_, err = tx.Exec(ctx, s)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		r.Log.Warn("DDL event trigger not installed (needs superuser, or rds_superuser on RDS and Aurora); schema changes made directly on the primary rely on TTL", "err", err)
+		r.St.C.Inc("ddl_trigger_missing")
 	}
 }
 
