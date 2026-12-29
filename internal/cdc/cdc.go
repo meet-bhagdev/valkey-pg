@@ -591,12 +591,27 @@ func (r *Runner) installDDLTrigger(ctx context.Context, c *pgx.Conn) {
 		 END $$`,
 		`ALTER EVENT TRIGGER valkey_pg_ddl ENABLE ALWAYS`,
 	}
+	// Every valkey-pg replica of this database installs the same trigger, and
+	// after a failover they all reconnect at once. Concurrent CREATE OR
+	// REPLACE FUNCTION fails with "tuple concurrently updated", so take turns,
+	// and install all of it or none of it.
+	tx, err := c.Begin(ctx)
+	if err == nil {
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('valkey_pg_ddl_trigger'))`)
+	}
 	for _, s := range stmts {
-		if _, err := c.Exec(ctx, s); err != nil {
-			r.Log.Warn("DDL event trigger not installed (needs superuser, or rds_superuser on RDS and Aurora); schema changes made directly on the primary rely on TTL", "err", err)
-			r.St.C.Inc("ddl_trigger_missing")
-			return
+		if err != nil {
+			break
 		}
+		_, err = tx.Exec(ctx, s)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		r.Log.Warn("DDL event trigger not installed (needs superuser, or rds_superuser on RDS and Aurora); schema changes made directly on the primary rely on TTL", "err", err)
+		r.St.C.Inc("ddl_trigger_missing")
 	}
 }
 
