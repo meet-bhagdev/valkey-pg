@@ -856,30 +856,34 @@ func (s *session) extended(batch []rawMsg) error {
 			ep.waitOn = f
 			waits = append(waits, ep)
 		}
-		if all && len(waits) > 0 {
-			ok := true
-			for _, ep := range waits {
-				e := ep.waitOn.wait()
-				if e == nil || (ep.portal.descIdx >= 0 && e.RowDesc == nil) {
-					ok = false
-					break
-				}
-				ep.entry = e
+		if all && len(waits) > 0 && waitFlights(waits) {
+			s.srv.C.Add("coalesced", int64(len(waits)))
+			return s.serveLocal(batch, p, start)
+		}
+		// The peek above and joinFlight are not atomic, so a burst of
+		// sessions can all see no flight and then find one here. A session
+		// that leads nothing shares those results too, instead of running
+		// the query again. It never waits while leading, so no two sessions
+		// can wait on each other.
+		waits, leads := waits[:0], false
+		for _, ep := range p.execs {
+			if ep.entry != nil {
+				continue
 			}
-			if ok {
-				s.srv.C.Add("coalesced", int64(len(waits)))
-				return s.serveLocal(batch, p, start)
+			if f, leader := s.srv.joinFlight(ep.key); leader {
+				ep.lead, leads = f, true
+			} else {
+				ep.waitOn = f
+				waits = append(waits, ep)
 			}
-			for _, ep := range waits {
-				ep.entry = nil
-			}
+		}
+		if !leads && !p.cannotServe && len(waits) > 0 && waitFlights(waits) {
+			s.srv.C.Add("coalesced", int64(len(waits)))
+			return s.serveLocal(batch, p, start)
 		}
 		for _, ep := range p.execs {
 			if ep.entry == nil {
 				s.srv.C.Inc("misses")
-				if f, leader := s.srv.joinFlight(ep.key); leader {
-					ep.lead = f
-				}
 			}
 		}
 		defer func() {
@@ -891,6 +895,22 @@ func (s *session) extended(batch []rawMsg) error {
 		}()
 	}
 	return s.forward(batch, p)
+}
+
+// waitFlights fills each exec from the flight it waits on. It reports false,
+// with every entry cleared, if any result is missing or not shareable.
+func waitFlights(waits []*execPlan) bool {
+	for _, ep := range waits {
+		e := ep.waitOn.wait()
+		if e == nil || (ep.portal.descIdx >= 0 && e.RowDesc == nil) {
+			for _, w := range waits {
+				w.entry = nil
+			}
+			return false
+		}
+		ep.entry = e
+	}
+	return true
 }
 
 func (s *session) serveLocal(batch []rawMsg, p *plan, start time.Time) error {
