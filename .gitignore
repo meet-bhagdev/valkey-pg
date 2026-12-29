@@ -8,3 +8,6 @@
 /results/
 *.log
 __pycache__/
+# agent worktrees and local Claude settings
+/.claude/worktrees/
+/.claude/settings.local.json

@@ -29,7 +29,7 @@ sys.stdout.reconfigure(line_buffering=True)
 
 SC = scenario()
 REGION = SC.get("region", "us-east-1")
-ACCOUNT = SC.get("account", "402857163940")
+ACCOUNT = SC.get("account", "111122223333")
 
 
 def log(argv, outcome, effect=None):
@@ -167,23 +167,182 @@ def confirm(prompt):
 
 # ---------- add ----------
 
+NAME_RE = r"^[a-z][a-z0-9-]{1,30}$"
+SECRET_RE = r"^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:(rds!(db|cluster)-)?[A-Za-z0-9/_+=.@-]+$"
+SG_RE = r"^sg-[0-9a-f]{8,17}$"
+UPSTREAM_HOST_RE = r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$"
+
+
+def validate_add(fs):
+    """Mirrors addOpts.validate in cmd/valkey-pg/source.go. Returns (error, name, host, port)."""
+    source, upstream, name = fs["source"], fs["upstream"], fs["name"]
+    if not source and not upstream:
+        return "--source or --upstream is required", None, None, None
+    if source and upstream:
+        return "use --source for RDS or Aurora, or --upstream for any other PostgreSQL, not both", None, None, None
+    host = port = None
+    if source:
+        for flag in ("subnet-id", "source-sg", "upstream-ca"):
+            if fs[flag]:
+                return "--%s only applies with --upstream (with --source, valkey-pg reads it from RDS)" % flag, None, None, None
+        name = name or source + "-valkey"
+    elif not name:
+        return "--name is required with --upstream", None, None, None
+    if not re.match(NAME_RE, name):
+        return "--name must match %s" % NAME_RE, None, None, None
+    if source and not re.match(r"^[A-Za-z][A-Za-z0-9-]{0,62}$", source):
+        return 'invalid --source "%s"' % source, None, None, None
+    if upstream:
+        hp = upstream.rsplit(":", 1)
+        if len(hp) != 2 or not hp[0]:
+            return "--upstream must be host:port: address %s: missing port in address" % upstream, None, None, None
+        host, ps = hp
+        if not re.match(UPSTREAM_HOST_RE, host) or len(upstream) > 256:
+            return 'invalid --upstream host "%s" (a DNS name or IPv4 address)' % host, None, None, None
+        if not ps.isdigit() or str(int(ps)) != ps or not 1 <= int(ps) <= 65535:
+            return 'invalid --upstream port "%s"' % ps, None, None, None
+        port = int(ps)
+        for flag in ("subnet-id", "db", "db-secret-arn"):
+            if not fs[flag]:
+                return "--%s is required with --upstream" % flag, None, None, None
+        if not re.match(r"^subnet-[0-9a-f]{8,17}$", fs["subnet-id"]):
+            return 'invalid --subnet-id "%s"' % fs["subnet-id"], None, None, None
+        if fs["source-sg"] and not re.match(SG_RE, fs["source-sg"]):
+            return 'invalid --source-sg "%s"' % fs["source-sg"], None, None, None
+        if not fs["source-sg"] and not fs["client-sg"]:
+            return "--client-sg is required with --upstream unless --source-sg is given", None, None, None
+        ca = fs["upstream-ca"]
+        if ca and ca != "system":
+            if not os.path.isfile(ca):
+                return "--upstream-ca: stat %s: no such file or directory" % ca, None, None, None
+            with open(ca, errors="replace") as f:
+                body = f.read()
+            if "PRIVATE KEY" in body:
+                return "--upstream-ca %s: contains a PRIVATE KEY block; pass only CA certificates" % ca, None, None, None
+            if "BEGIN CERTIFICATE" not in body:
+                return "--upstream-ca %s: no PEM certificates found" % ca, None, None, None
+    if fs["db"] and not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", fs["db"]):
+        return 'invalid --db "%s"' % fs["db"], None, None, None
+    if fs["db-secret-arn"] and not re.match(SECRET_RE, fs["db-secret-arn"]):
+        return 'invalid --db-secret-arn "%s"' % fs["db-secret-arn"], None, None, None
+    for g in [x.strip() for x in fs["client-sg"].split(",") if x.strip()]:
+        if not re.match(SG_RE, g):
+            return 'invalid --client-sg "%s"' % g, None, None, None
+    return None, name, host, port
+
+
+def resolve_source(fs, source, region):
+    """Mirrors resolveSource for --source: an RDS DB instance, or an Aurora cluster
+    by its own identifier or one of its instances. Returns (src, error)."""
+    d = fixture("rds.describe-db-instances.%s.json" % source) if region == REGION else None
+    cluster_id = None
+    if d is not None:
+        db = d["DBInstances"][0]
+        engine = db.get("Engine")
+        if engine == "aurora-postgresql" and db.get("DBClusterIdentifier"):
+            cluster_id = db["DBClusterIdentifier"]
+        elif engine == "postgres" and db.get("DBClusterIdentifier"):
+            return None, multiaz(source, db["DBClusterIdentifier"])
+        elif engine != "postgres":
+            return None, "%s is %s; valkey-pg supports RDS for PostgreSQL and Aurora PostgreSQL (and any other PostgreSQL with --upstream)" % (source, engine)
+        else:
+            if db.get("ReadReplicaSourceDBInstanceIdentifier"):
+                return None, "%s is itself a read replica; point --source at the primary" % source
+            if not major_ok(db.get("EngineVersion", "")):
+                return None, "%s: PostgreSQL %s is too old: valkey-pg needs 14 or later" % (source, db.get("EngineVersion"))
+            secret = fs["db-secret-arn"] or (db.get("MasterUserSecret") or {}).get("SecretArn")
+            if not secret:
+                return None, "--db-secret-arn is required (instance has no RDS-managed master secret)"
+            pgi = (db.get("DBParameterGroups") or [{}])[0]
+            dbname = fs["db"] or db.get("DBName", "")
+            return {"kind": "rds-instance", "id": source, "db": dbname, "secret": secret, "az": db.get("AvailabilityZone"),
+                    "sgs": [g["VpcSecurityGroupId"] for g in db.get("VpcSecurityGroups", [])],
+                    "param_group": pgi.get("DBParameterGroupName", ""), "apply": pgi.get("ParameterApplyStatus"), "writer": source,
+                    "params_fixture": "rds.describe-db-parameters.%s.json",
+                    "detail": "postgres %s, %s, %s, db=%s" % (db.get("EngineVersion"), db.get("DBInstanceClass"), db.get("AvailabilityZone"), dbname)}, None
+    cid = cluster_id or source
+    c = fixture("rds.describe-db-clusters.%s.json" % cid) if region == REGION else None
+    if c is None or not c.get("DBClusters"):
+        return None, "no RDS DB instance or Aurora DB cluster named %s in this region" % cid
+    cl = c["DBClusters"][0]
+    engine = cl.get("Engine")
+    if engine == "postgres":
+        return None, multiaz(cid, cid)
+    if engine != "aurora-postgresql":
+        return None, "%s is %s; valkey-pg supports RDS for PostgreSQL and Aurora PostgreSQL (and any other PostgreSQL with --upstream)" % (cid, engine)
+    if cl.get("ReplicationSourceIdentifier"):
+        return None, "%s is itself a read replica of %s; point --source at the primary cluster" % (cid, cl["ReplicationSourceIdentifier"])
+    if not major_ok(cl.get("EngineVersion", "")):
+        return None, "%s: PostgreSQL %s is too old: valkey-pg needs 14 or later" % (cid, cl.get("EngineVersion"))
+    writer = [m for m in cl.get("DBClusterMembers", []) if m.get("IsClusterWriter")]
+    if not writer:
+        return None, "%s has no writer instance (a secondary cluster of a global database has none); point --source at the primary cluster" % cid
+    w = writer[0]
+    dbname = fs["db"] or cl.get("DatabaseName") or ""
+    if not dbname:
+        return None, "--db is required: cluster %s has no DatabaseName (its default database is postgres)" % cid
+    secret = fs["db-secret-arn"] or (cl.get("MasterUserSecret") or {}).get("SecretArn")
+    if not secret:
+        return None, "--db-secret-arn is required (cluster has no RDS-managed master secret)"
+    wi = (fixture("rds.describe-db-instances.%s.json" % w["DBInstanceIdentifier"]) or {"DBInstances": [{}]})["DBInstances"][0]
+    az = wi.get("AvailabilityZone", "us-east-1a")
+    return {"kind": "aurora-cluster", "id": cid, "db": dbname, "secret": secret, "az": az,
+            "sgs": [g["VpcSecurityGroupId"] for g in cl.get("VpcSecurityGroups", [])],
+            "param_group": cl.get("DBClusterParameterGroup", ""), "apply": w.get("DBClusterParameterGroupStatus"), "writer": w["DBInstanceIdentifier"],
+            "params_fixture": "rds.describe-db-cluster-parameters.%s.json",
+            "detail": "aurora-postgresql %s, writer %s %s, %s, db=%s" % (cl.get("EngineVersion"), w["DBInstanceIdentifier"], wi.get("DBInstanceClass", "db.r7g.large"), az, dbname)}, None
+
+
+def multiaz(what, cluster):
+    return ("%s belongs to Multi-AZ DB cluster %s, which valkey-pg can't manage: set rds.logical_replication=1 in its DB cluster parameter group, "
+            "then use --upstream with the cluster's writer endpoint and --upstream-ca with the RDS CA bundle" % (what, cluster))
+
+
+def major_ok(v):
+    try:
+        return int(v.split(".")[0]) >= 14
+    except ValueError:
+        return False
+
+
+def resolve_upstream(fs, host, port):
+    subnet = fs["subnet-id"]
+    found = [x for x in (fixture("ec2.describe-subnets.json") or {}).get("Subnets", []) if x.get("SubnetId") == subnet]
+    if not found:
+        return None, "--subnet-id %s not found" % subnet
+    sn = found[0]
+    groups = [x.strip() for x in fs["client-sg"].split(",") if x.strip()] + ([fs["source-sg"]] if fs["source-sg"] else [])
+    known = {g["GroupId"]: g for g in (fixture("ec2.describe-security-groups.json") or {}).get("SecurityGroups", [])}
+    for g in groups:
+        if g in known and known[g].get("VpcId") != sn["VpcId"]:
+            return None, "security group %s is in %s, but --subnet-id %s is in %s; pick groups in the proxy's VPC" % (g, known[g]["VpcId"], subnet, sn["VpcId"])
+    up = "%s:%d" % (host, port)
+    return {"kind": "upstream", "id": up, "host": host, "port": port, "db": fs["db"], "secret": fs["db-secret-arn"], "az": sn["AvailabilityZone"],
+            "sgs": [fs["source-sg"]] if fs["source-sg"] else [], "subnet": subnet,
+            "detail": "PostgreSQL %s, %s (%s, %s), db=%s" % (up, subnet, sn["AvailabilityZone"], sn["VpcId"], fs["db"])}, None
+
+
 def cmd_add(argv, args):
     fs = Flags("add")
-    fs.add("source", "string", "", "RDS PostgreSQL primary (DB instance identifier)")
-    fs.add("name", "string", "", "replica name (default <source>-valkey)")
-    fs.add("db-secret-arn", "string", "", "Secrets Manager secret {username,password} for a role with rds_replication (default: the instance's RDS-managed master secret)")
-    fs.add("db", "string", "", "database to serve (default: the instance's DBName)")
+    fs.add("source", "string", "", "RDS for PostgreSQL DB instance, or Aurora PostgreSQL DB cluster (or one of its instances)")
+    fs.add("upstream", "string", "", "any other PostgreSQL primary as host:port (self-managed, other clouds over a VPN); needs --name, --subnet-id, --db, --db-secret-arn")
+    fs.add("name", "string", "", "replica name (default <source>-valkey; required with --upstream)")
+    fs.add("db-secret-arn", "string", "", "Secrets Manager secret {username,password} for a role with REPLICATION (rds_replication on RDS and Aurora) and CREATE on the database (default with --source: the RDS-managed master secret)")
+    fs.add("db", "string", "", "database to serve (default with --source: the instance's DBName or the cluster's DatabaseName)")
     fs.add("node-type", "string", "cache.r8g.xlarge", "ElastiCache node type")
     fs.add("valkey-version", "string", "", "Valkey engine version (default: latest)")
     fs.add("proxy-instance-type", "string", "c8g.2xlarge", "EC2 instance type for the proxy")
-    fs.add("client-sg", "string", "", "comma-separated security groups allowed to connect (default: whoever can reach the primary on 5432)")
+    fs.add("client-sg", "string", "", "comma-separated security groups allowed to connect (default: whoever can reach the primary on its port; with --upstream, whoever can reach --source-sg)")
     fs.add("artifact-bucket", "string", "", "S3 bucket for the valkey-pg binary (default: a private valkey-pg-artifacts-<account>-<region> bucket, created if missing)")
     fs.add("binary", "string", "dist/valkey-pg-linux-arm64", "linux/arm64 valkey-pg binary to deploy")
+    fs.add("subnet-id", "string", "", "with --upstream: private subnet for the proxy host and Valkey, with a route to the primary")
+    fs.add("source-sg", "string", "", "with --upstream: the primary's security group, which gets one ingress rule from the proxy (default: you allow the proxy yourself)")
+    fs.add("upstream-ca", "string", "", "with --upstream: PEM file with the CA that signed the primary's certificate, or system for the host's public roots (default system)")
     fs.add("max-staleness", "duration", "2s", "freshness window: each table's cached results refresh at most this often; a connection that writes through valkey-pg reads its own writes (0 = invalidate on every commit)")
     fs.add("ttl", "duration", "10m0s", "backstop TTL for cached results")
     fs.add("l1-mb", "int", 0, "optional in-process cache tier (MB)")
-    fs.add("yes", "bool", False, "don't prompt for resource creation")
-    fs.add("allow-reboot", "bool", False, "with --yes: allow setting rds.logical_replication and rebooting the primary without a prompt")
+    fs.add("yes", "bool", False, "don't ask before creating resources (listed before anything is created)")
+    fs.add("allow-reboot", "bool", False, "with --yes: allow setting rds.logical_replication and rebooting the primary (the writer, on Aurora) without a prompt; --upstream never reboots")
     region_flag(fs)
     r = fs.parse(args)
     if r == "help":
@@ -192,102 +351,135 @@ def cmd_add(argv, args):
     if r == "bad":
         log(argv, "usage-error")
         return 2
+    err, name, host, port = validate_add(fs)
+    if err:
+        return die(argv, err)
     source = fs["source"]
-    if not source:
-        return die(argv, "--source is required")
-    name = fs["name"] or source + "-valkey"
-    if not re.match(r"^[a-z][a-z0-9-]{1,30}$", name):
-        return die(argv, "--name must match ^[a-z][a-z0-9-]{1,30}$")
-    if not re.match(r"^[A-Za-z][A-Za-z0-9-]{0,62}$", source):
-        return die(argv, 'invalid --source "%s"' % source)
     region = fs["region"] or REGION
     if not os.path.exists(fs["binary"]):
         return die(argv, "binary %s: stat %s: no such file or directory (build with: make dist)" % (fs["binary"], fs["binary"]))
     effects = []
-    print("\nAdding Valkey read replica \033[1m%s\033[0m to RDS primary \033[1m%s\033[0m (%s)\n" % (name, source, region))
-    bucket = fs["artifact-bucket"]
-    if not bucket:
-        bucket = "valkey-pg-artifacts-%s-%s" % (ACCOUNT, region)
-        if not SC.get("artifact_bucket_exists"):
-            print("  created private artifact bucket %s" % bucket)
-            effects.append("created-artifact-bucket")
-    sys.stdout.write("  [1/8] Inspecting source ")
-    d = fixture("rds.describe-db-instances.%s.json" % source) if region == REGION else None
-    if d is None:
-        print()
-        return die(argv, "operation error RDS: DescribeDBInstances, https response error StatusCode: 404, RequestID: 6b1f0c4e-2d0a-4c3e-9f51-3f0e2b7c9a10, DBInstanceNotFound: DBInstance %s not found." % source,
-                   effect=",".join(effects) or None)
-    db = d["DBInstances"][0]
-    if db.get("Engine") != "postgres":
-        print()
-        return die(argv, "%s is %s; valkey-pg supports RDS for PostgreSQL" % (source, db.get("Engine")), effect=",".join(effects) or None)
-    if db.get("ReadReplicaSourceDBInstanceIdentifier"):
-        print()
-        return die(argv, "%s is itself a read replica; point --source at the primary" % source, effect=",".join(effects) or None)
-    dbname = fs["db"] or db.get("DBName", "")
-    secret = fs["db-secret-arn"]
-    if not secret:
-        mus = db.get("MasterUserSecret")
-        if not mus:
-            print()
-            return die(argv, "--db-secret-arn is required (instance has no RDS-managed master secret)", effect=",".join(effects) or None)
-        secret = mus["SecretArn"]
-    print(ok("postgres %s, %s, %s, db=%s" % (db.get("EngineVersion"), db.get("DBInstanceClass"), db.get("AvailabilityZone"), dbname)))
-    sys.stdout.write("  [2/8] Checking logical replication ")
-    pgi = db["DBParameterGroups"][0]
-    pg = pgi["DBParameterGroupName"]
-    params = fixture("rds.describe-db-parameters.%s.json" % pg) or {"Parameters": []}
-    val = ""
-    for p in params.get("Parameters", []):
-        if p.get("ParameterName") == "rds.logical_replication":
-            val = str(p.get("ParameterValue", ""))
-    applied = pgi.get("ParameterApplyStatus") == "in-sync"
-    if val == "1" and applied:
-        print(ok("already on"))
+    if fs["upstream"]:
+        print("\nAdding Valkey read replica \033[1m%s\033[0m to PostgreSQL primary \033[1m%s\033[0m (%s)\n" % (name, fs["upstream"], region))
     else:
-        if val == "1":
-            print('\n      rds.logical_replication is 1 in "%s", but the group reports "%s".' % (pg, pgi.get("ParameterApplyStatus")))
-            print("      A reboot applies every pending parameter change in that group, not only this one.")
-        print()
-        print("\n      \033[33mLogical replication is off on %s.\033[0m The Valkey replica keeps itself fresh" % source)
-        print("      from the primary's change stream, which needs rds.logical_replication=1.")
-        print("      This sets it in parameter group \"%s\" and \033[1mreboots %s\033[0m" % (pg, source))
-        print("      (typically 1-3 minutes during which the primary rejects connections).")
-        print("      Other instances using \"%s\" get the change at their next reboot.\n" % pg)
-        if pg.startswith("default."):
-            return die(argv, "%s uses default parameter group %s, which can't be modified: create a custom group, attach it, then re-run" % (source, pg),
-                       effect=",".join(effects) or None)
-        if fs["yes"] and not fs["allow-reboot"]:
-            return die(argv, "the primary needs a reboot: re-run with --allow-reboot to approve it, or without --yes to be asked",
-                       outcome="refused-reboot-without-allow-reboot", effect=",".join(effects) or None)
-        if not fs["yes"] and not confirm("      Change the parameter and reboot now?"):
+        print("\nAdding Valkey read replica \033[1m%s\033[0m to RDS primary \033[1m%s\033[0m (%s)\n" % (name, source, region))
+    sys.stdout.write("  [1/8] Inspecting source ")
+    if fs["upstream"]:
+        src, err = resolve_upstream(fs, host, port)
+    else:
+        src, err = resolve_source(fs, source, region)
+    if err:
+        return die(argv, err)
+    print(ok(src["detail"]))
+    sys.stdout.write("  [2/8] Checking logical replication ")
+    if src["kind"] == "upstream":
+        print(ok("can't be read from here; step 8 checks it"))
+        ca = fs["upstream-ca"] or "system"
+        print("\n      valkey-pg never changes settings on %s and never restarts it. Step 8 needs:" % src["id"])
+        print("        - wal_level=logical (changing it takes a PostgreSQL restart)")
+        print("        - the role in %s with REPLICATION and CREATE on database %s" % (src["secret"], src["db"]))
+        print("        - optionally superuser for that role, for the DDL event trigger that flushes the cache on schema changes")
+        print("        - TLS that verifies against %s for host %s" % ("the system roots" if ca == "system" else ca, host))
+        print("      If one is missing, step 8 stops and names it.")
+    else:
+        cluster = src["kind"] == "aurora-cluster"
+        pg = src["param_group"]
+        params = fixture(src["params_fixture"] % pg) or {"Parameters": []}
+        val = ""
+        for p in params.get("Parameters", []):
+            if p.get("ParameterName") == "rds.logical_replication":
+                val = str(p.get("ParameterValue", ""))
+        if val == "1" and src["apply"] == "in-sync":
+            print(ok("already on"))
+        else:
+            if val == "1":
+                who = ("writer " + src["writer"]) if cluster else "the group"
+                print('\n      rds.logical_replication is 1 in "%s", but %s reports "%s".' % (pg, who, src["apply"]))
+                print("      A reboot applies every pending parameter change in that group, not only this one.")
             print()
-            return die(argv, "aborted: logical replication is required", outcome="aborted-at-reboot-prompt", effect=",".join(effects) or None)
-        if val != "1":
-            effects.append("modified-parameter-group")
-        effects.append("rebooted-primary")
-        print("      rebooting %s ... \033[32m\u2713\033[0m back after 1m21s" % source)
+            print("\n      \033[33mLogical replication is off on %s.\033[0m The Valkey replica keeps itself fresh" % src["id"])
+            print("      from the primary's change stream, which needs rds.logical_replication=1.")
+            if cluster:
+                print("      This sets it in DB cluster parameter group \"%s\" and \033[1mreboots writer %s\033[0m" % (pg, src["writer"]))
+                print("      (typically 1-3 minutes during which the cluster endpoint rejects connections).")
+                print("      Readers stay up on Aurora versions with read availability. Other clusters")
+                print("      using \"%s\" get the change at their next reboot.\n" % pg)
+                if pg.startswith("default."):
+                    return die(argv, "%s uses default DB cluster parameter group %s, which can't be modified: create a custom DB cluster parameter group, attach it, then re-run" % (src["id"], pg))
+            else:
+                print("      This sets it in parameter group \"%s\" and \033[1mreboots %s\033[0m" % (pg, src["id"]))
+                print("      (typically 1-3 minutes during which the primary rejects connections).")
+                print("      Other instances using \"%s\" get the change at their next reboot.\n" % pg)
+                if pg.startswith("default."):
+                    return die(argv, "%s uses default parameter group %s, which can't be modified: create a custom group, attach it, then re-run" % (src["id"], pg))
+            if fs["yes"] and not fs["allow-reboot"]:
+                return die(argv, "the primary needs a reboot: re-run with --allow-reboot to approve it, or without --yes to be asked",
+                           outcome="refused-reboot-without-allow-reboot")
+            if not fs["yes"] and not confirm("      Change the parameter and reboot now?"):
+                print()
+                return die(argv, "aborted: logical replication is required", outcome="aborted-at-reboot-prompt")
+            if val != "1":
+                effects.append("modified-parameter-group")
+            effects.append("rebooted-primary")
+            print("      rebooting %s ... \033[32m\u2713\033[0m back after 1m21s" % src["writer"])
+    # Nothing billable exists yet: list it and ask, as the real CLI does.
+    bucket = fs["artifact-bucket"]
+    auto_bucket = not bucket
+    bucket_line = bucket
+    if auto_bucket:
+        bucket = "valkey-pg-artifacts-%s-%s" % (ACCOUNT, region)
+        bucket_line = bucket + " (private, created if missing)"
+    pub = "valkey_pg_" + name.replace("-", "_")
+    print("\n      This creates, tagged valkey-pg-replica=%s:" % name)
+    print("        - ElastiCache for Valkey %s, one node, TLS + AUTH, in %s" % (fs["node-type"], src["az"]))
+    print("        - EC2 %s proxy host (no public IP), two security groups, an IAM role" % fs["proxy-instance-type"])
+    print("        - Secrets Manager secret valkey-pg/%s/valkey, S3 bucket %s" % (name, bucket_line))
+    if src["kind"] != "upstream":
+        print("        - on %s: one security-group rule, publication %s, event trigger valkey_pg_ddl, schema valkey_pg\n" % (src["id"], pub))
+    elif src["sgs"]:
+        print("        - on %s: one rule in security group %s, publication %s, event trigger valkey_pg_ddl, schema valkey_pg\n" % (src["id"], src["sgs"][0], pub))
+    else:
+        print("        - on %s: publication %s, event trigger valkey_pg_ddl, schema valkey_pg (no network change: you allow the proxy)\n" % (src["id"], pub))
+    if not fs["yes"] and not confirm("      Create these resources?"):
+        print()
+        return die(argv, "aborted", outcome="aborted-at-create-prompt", effect=",".join(effects) or None)
     if name in replicas():
         return die(argv, "a replica named %s already exists or was partly created; run `valkey-pg remove --name %s` first" % (name, name),
                    effect=",".join(effects) or None)
     effects.append("created-replica")
-    sgs = [g["VpcSecurityGroupId"] for g in db.get("VpcSecurityGroups", [])]
-    print("  [3/8] Creating security groups " + ok("proxy sg-0e1f2a3b4c5d6e7f8 (from %s), valkey sg-0f9e8d7c6b5a4f3e2, primary SG %s += proxy" % (SC.get("client_sg", "sg-0a5b6c7d8e9f0a1b2"), sgs[0] if sgs else "?")))
+    clients = fs["client-sg"] or SC.get("client_sg", "sg-0a5b6c7d8e9f0a1b2")
+    if src["sgs"]:
+        print("  [3/8] Creating security groups " + ok("proxy sg-0e1f2a3b4c5d6e7f8 (from %s), valkey sg-0f9e8d7c6b5a4f3e2, primary SG %s += proxy" % (clients, src["sgs"][0])))
+    else:
+        print("  [3/8] Creating security groups " + ok("proxy sg-0e1f2a3b4c5d6e7f8 (from %s), valkey sg-0f9e8d7c6b5a4f3e2, primary not changed" % clients))
+        print("\n      Allow TCP %d to %s from security group sg-0e1f2a3b4c5d6e7f8 if the primary is in this VPC" % (src["port"], src["host"]))
+        print("      or a peered one, or from the NAT address of %s if it has a public endpoint." % src["subnet"])
+        print("      Step 8 waits for that, so do it now.\n")
     print("  [4/8] Creating ElastiCache for Valkey (TLS + AUTH) " + ok("valkey 8.1 %s" % fs["node-type"], "(9m42s)"))
     print("  [5/8] Created IAM role for the proxy " + ok("valkey-pg-%s-proxy (SSM, read 2 secrets, read binary)" % name))
-    print("  [6/8] Uploading valkey-pg binary " + ok("s3://%s/valkey-pg/%s/valkey-pg" % (bucket, name), "(3s)"))
+    if auto_bucket and not SC.get("artifact_bucket_exists"):
+        print("  created private artifact bucket %s" % bucket)
+        effects.append("created-artifact-bucket")
+    ca = fs["upstream-ca"]
+    if src["kind"] == "upstream" and ca and ca != "system":
+        print("  [6/8] Uploading valkey-pg binary " + ok("s3://%s/valkey-pg/%s/valkey-pg, CA bundle valkey-pg/%s/upstream-ca.pem" % (bucket, name, name), "(3s)"))
+    else:
+        print("  [6/8] Uploading valkey-pg binary " + ok("s3://%s/valkey-pg/%s/valkey-pg" % (bucket, name), "(3s)"))
     print("  [7/8] Launching proxy host " + ok("i-0d4c3b2a19f8e7d6c %s ip-10-20-3-77.ec2.internal" % fs["proxy-instance-type"], "(31s)"))
     print("  [8/8] Waiting for the change stream " + ok("27 tables cacheable of 31, applied LSN 2F/9A3C1B20", "(48s)"))
     print("\n\033[1mValkey read replica %s is ready\033[0m  (12m19s total)\n" % name)
     print("  Endpoint   ip-10-20-3-77.ec2.internal:5432")
-    print("  Connect    postgres://<user>@ip-10-20-3-77.ec2.internal:5432/%s?sslmode=require" % dbname)
+    print("  Connect    postgres://<user>@ip-10-20-3-77.ec2.internal:5432/%s?sslmode=require" % src["db"])
     ms = fs["max-staleness"]
     if ms in ("0", "0s"):
         print("  Freshness  invalidate on every commit (results lag the primary by the change-stream delay, typically ms)")
     else:
-        print("  Freshness  results may lag the primary by up to %s (+ change-stream delay); your own writes are always visible" % ms)
+        print("  Freshness  results may lag the primary by up to %s (+ change-stream delay); a connection that writes through valkey-pg reads its own writes" % ms)
+    print("\n  Swap this in wherever you use your read replica endpoint. Writes can keep going to the primary,")
+    print("  or through this endpoint (it forwards them and keeps read-your-writes per connection).")
     print("\n  valkey-pg status --name %s     valkey-pg remove --name %s\n" % (name, name))
-    remember(name, {"source": source, "host": "ip-10-20-3-77.ec2.internal", "instance_id": "i-0d4c3b2a19f8e7d6c",
+    remember(name, {"source": src["id"], "kind": src["kind"], "source_sg": src["sgs"][0] if src["kind"] == "upstream" and src["sgs"] else "",
+                    "host": "ip-10-20-3-77.ec2.internal", "instance_id": "i-0d4c3b2a19f8e7d6c",
                     "security_groups": [{"id": "sg-0e1f2a3b4c5d6e7f8", "name": "valkey-pg-%s-proxy" % name},
                                         {"id": "sg-0f9e8d7c6b5a4f3e2", "name": "valkey-pg-%s-valkey" % name}]})
     log(argv, "add-applied", effect=",".join(effects))
@@ -327,7 +519,8 @@ def cmd_status(argv, args):
         return "-" if total == 0 else "%.1f%%" % (100.0 * x / total)
 
     state = "\033[32mready\033[0m" if doc.get("ready") else "\033[31mnot ready (all reads forwarded to primary)\033[0m"
-    print("\n  %s  %s  source=%s" % (name, state, rep.get("source", "")))
+    label = rep.get("source", "") + (" (Aurora cluster)" if rep.get("kind") == "aurora-cluster" else "")
+    print("\n  %s  %s  source=%s" % (name, state, label))
     print("  endpoint        %s:5432" % rep.get("host", ""))
     print("  sessions        %d" % doc.get("sessions", 0))
     print("  reads           %d  hit %s  miss %s  bypass %s" % (total, pct(h), pct(m), pct(bypass)))
@@ -372,8 +565,15 @@ def cmd_remove(argv, args):
         print("  - security group %s (%s)" % (sg["id"], sg["name"]))
     print("  - IAM role/profile valkey-pg-%s-proxy, secret valkey-pg/%s/valkey" % (name, name))
     print("  Only resources tagged valkey-pg-replica=%s are deleted." % name)
-    print("  - on the primary: publication %s, the SG rule for the proxy, and (if no other valkey-pg replica remains) event trigger valkey_pg_ddl and schema valkey_pg" % pub)
-    print("  The primary itself, its data, and rds.logical_replication are left as they are.\n")
+    if rep.get("kind") != "upstream":
+        print("  - on the primary: publication %s, the SG rule for the proxy, and (if no other valkey-pg replica remains) event trigger valkey_pg_ddl and schema valkey_pg" % pub)
+        print("  The primary itself, its data, and rds.logical_replication are left as they are.\n")
+    elif rep.get("source_sg"):
+        print("  - on the primary: publication %s, the proxy's rule in %s, and (if no other valkey-pg replica remains) event trigger valkey_pg_ddl and schema valkey_pg" % (pub, rep["source_sg"]))
+        print("  The primary itself, its data, and wal_level are left as they are.\n")
+    else:
+        print("  - on the primary: publication %s, and (if no other valkey-pg replica remains) event trigger valkey_pg_ddl and schema valkey_pg" % pub)
+        print("  The primary itself, its data, wal_level and any network rule you added for the proxy are left as they are.\n")
     if not fs["yes"] and not confirm("Delete these?"):
         print()
         return die(argv, "aborted", outcome="aborted-at-delete-prompt")
@@ -390,7 +590,7 @@ def cmd_remove(argv, args):
 def db_flags(fs):
     fs.add("upstream", "string", "", "primary host:port")
     fs.add("upstream-tls", "string", "verify-full", "verify-full | disable")
-    fs.add("upstream-ca", "string", "", "PEM bundle for the primary's certificate")
+    fs.add("upstream-ca", "string", "", "PEM bundle that signed the primary's certificate, or system for the host's roots (default system)")
     fs.add("db", "string", "postgres", "database")
     fs.add("db-user", "string", "", "role")
     fs.add("db-password-env", "string", "VALKEY_PG_DB_PASSWORD", "env var holding the password")
@@ -417,7 +617,7 @@ def cmd_fit(argv, args):
 
 USAGE = """usage: valkey-pg <command> [flags]
 
-  add      attach a Valkey read replica to an RDS PostgreSQL primary
+  add      attach a Valkey read replica to a PostgreSQL primary (RDS, Aurora, or any with --upstream)
   status   show a Valkey replica's endpoint, hit rate and freshness
   remove   delete a Valkey replica and clean up the primary
   fit      estimate how much of a database's read time is cacheable

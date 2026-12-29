@@ -37,11 +37,13 @@ The session runs until someone stops it, so the user runs it in their own termin
 
 ## Measure fit with `valkey-pg fit`
 
-`valkey-pg fit` reads `pg_stat_statements` and reports the share of SELECT time that valkey-pg could cache. The extension must be in `shared_preload_libraries` and created with `CREATE EXTENSION pg_stat_statements`. Run it from any host that can reach the database, for example the proxy host after `valkey-pg add`:
+`valkey-pg fit` reads `pg_stat_statements` and reports the share of SELECT time that valkey-pg could cache. It works with any PostgreSQL. The extension must be in `shared_preload_libraries` and created with `CREATE EXTENSION pg_stat_statements`. A role without `pg_read_all_stats` sees only its own statements, and `fit` prints how many it couldn't see. Run it from any host that can reach the database, for example the proxy host after `valkey-pg add`:
 
 ```bash
 /opt/valkey-pg/valkey-pg fit --upstream <endpoint>:5432 --upstream-ca /opt/valkey-pg/rds-ca.pem --db <db> --db-secret-arn <arn> --region <region>
 ```
+
+With `--upstream` replicas, pass the same CA the proxy uses. That is `--upstream-ca /opt/valkey-pg/upstream-ca.pem` when a file was given, or `--upstream-ca system`.
 
 Run it against each read replica as well. Read traffic usually lands there, and `pg_stat_statements` is per instance.
 
@@ -54,6 +56,7 @@ Run it against each read replica as well. Read traffic usually lands there, and 
 | `change stream lag` | Time from commit on the primary until valkey-pg applied it |
 | `hit latency` | Time inside the proxy to answer a hit (excludes client network) |
 | `tables cacheable of known` | Tables valkey-pg publishes and can cache |
+| `cdc_blocker` (JSON) and `blocked` | Why the change stream can't start, when it is down for a reason retrying won't fix (see troubleshooting.md) |
 
 ## Costs to mention to users
 

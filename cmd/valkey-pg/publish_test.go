@@ -62,7 +62,7 @@ func TestSecretArnAcceptsRDSManagedSecrets(t *testing.T) {
 	for _, arn := range []string{
 		"arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-0a1b2c3d-1111-2222-3333-444455556666-AbCdEf",
 		"arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!cluster-0a1b2c3d-1111-2222-3333-444455556666-AbCdEf",
-		"arn:aws:secretsmanager:us-east-1:123456789012:secret:DbSecret-pEEKSuZIMt4M-HOBief",
+		"arn:aws:secretsmanager:us-east-1:123456789012:secret:DbSecret-AbCdEf123456-XyZabc",
 	} {
 		if !secretArnRe.MatchString(arn) {
 			t.Errorf("rejected %s", arn)

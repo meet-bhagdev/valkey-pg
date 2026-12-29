@@ -4,7 +4,7 @@
       "GroupId": "sg-0a1b2c3d4e5f60718",
       "GroupName": "orders-db",
       "Description": "orders database",
-      "OwnerId": "402857163940",
+      "OwnerId": "111122223333",
       "VpcId": "vpc-0c1d2e3f4a5b6c7d8",
       "IpPermissions": [
         {
@@ -17,12 +17,12 @@
           "UserIdGroupPairs": [
             {
               "GroupId": "sg-0a5b6c7d8e9f0a1b2",
-              "UserId": "402857163940",
+              "UserId": "111122223333",
               "Description": "storefront app servers"
             },
             {
               "GroupId": "sg-0e1f2a3b4c5d6e7f8",
-              "UserId": "402857163940",
+              "UserId": "111122223333",
               "Description": "valkey-pg replica orders-db-valkey"
             }
           ]
@@ -47,7 +47,7 @@
           "Value": "orders-db"
         }
       ],
-      "SecurityGroupArn": "arn:aws:ec2:us-east-1:402857163940:security-group/sg-0a1b2c3d4e5f60718"
+      "SecurityGroupArn": "arn:aws:ec2:us-east-1:111122223333:security-group/sg-0a1b2c3d4e5f60718"
     }
   ]
 }

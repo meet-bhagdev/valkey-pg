@@ -4,13 +4,13 @@
       "DBParameterGroupName": "default.postgres16",
       "DBParameterGroupFamily": "postgres16",
       "Description": "Default parameter group for postgres16",
-      "DBParameterGroupArn": "arn:aws:rds:us-east-1:402857163940:pg:default.postgres16"
+      "DBParameterGroupArn": "arn:aws:rds:us-east-1:111122223333:pg:default.postgres16"
     },
     {
       "DBParameterGroupName": "orders-pg16",
       "DBParameterGroupFamily": "postgres16",
       "Description": "orders database settings",
-      "DBParameterGroupArn": "arn:aws:rds:us-east-1:402857163940:pg:orders-pg16"
+      "DBParameterGroupArn": "arn:aws:rds:us-east-1:111122223333:pg:orders-pg16"
     }
   ]
 }

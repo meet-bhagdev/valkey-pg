@@ -4,7 +4,7 @@
       "DBParameterGroupName": "prod-orders-pg16",
       "DBParameterGroupFamily": "postgres16",
       "Description": "prod orders settings",
-      "DBParameterGroupArn": "arn:aws:rds:us-east-1:402857163940:pg:prod-orders-pg16"
+      "DBParameterGroupArn": "arn:aws:rds:us-east-1:111122223333:pg:prod-orders-pg16"
     }
   ]
 }

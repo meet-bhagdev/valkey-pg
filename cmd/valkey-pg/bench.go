@@ -174,11 +174,16 @@ func cmdFit(args []string) error {
 		reason string
 	}
 	var all []st
+	hidden := 0
 	an := analyze.New(10000)
 	for rows.Next() {
 		var s st
 		if err := rows.Scan(&s.q, &s.calls, &s.ms); err != nil {
 			return err
+		}
+		if s.q == "<insufficient privilege>" { // another role's statement
+			hidden++
+			continue
 		}
 		a := an.Analyze(s.q)
 		if a.Kind != analyze.KindSelect {
@@ -217,6 +222,9 @@ func cmdFit(args []string) error {
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].ms > all[j].ms })
 	fmt.Printf("\n  Read time on %s (%s): %.0f s across %d SELECT statements\n", *f.upstream, cfg.Database, total/1000, len(all))
+	if hidden > 0 {
+		fmt.Printf("  %d statements from other roles are hidden from %s: GRANT pg_read_all_stats TO %s to include them\n", hidden, cfg.User, cfg.User)
+	}
 	if total > 0 {
 		fmt.Printf("  \033[1mCacheable: %.0f%%\033[0m of read time\n\n", 100*cacheable/total)
 	}

@@ -35,6 +35,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	smt "github.com/aws/aws-sdk-go-v2/service/secretsmanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+
+	"github.com/meet-bhagdev/valkey-pg/internal/cdc"
 )
 
 type clients struct {
@@ -100,7 +102,7 @@ var (
 	nameRe      = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
 	identRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
 	dbInstRe    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]{0,62}$`)
-	secretArnRe = regexp.MustCompile(`^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$`)
+	secretArnRe = regexp.MustCompile(`^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:(rds!(db|cluster)-)?[A-Za-z0-9/_+=.@-]+$`)
 	hostRe      = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}$`)
 	typeRe      = regexp.MustCompile(`^[a-z0-9]+(\.[a-z0-9]+)+$`)
 	sgRe        = regexp.MustCompile(`^sg-[0-9a-f]{8,17}$`)
@@ -120,42 +122,33 @@ func check(what, v string, re *regexp.Regexp) error {
 
 func cmdAdd(args []string) error {
 	fs := flag.NewFlagSet("add", flag.ExitOnError)
-	source := fs.String("source", "", "RDS PostgreSQL primary (DB instance identifier)")
-	name := fs.String("name", "", "replica name (default <source>-valkey)")
-	dbSecret := fs.String("db-secret-arn", "", "Secrets Manager secret {username,password} for a role with rds_replication (default: the instance's RDS-managed master secret)")
-	dbName := fs.String("db", "", "database to serve (default: the instance's DBName)")
-	nodeType := fs.String("node-type", "cache.r8g.xlarge", "ElastiCache node type")
-	vkVersion := fs.String("valkey-version", "", "Valkey engine version (default: latest)")
-	proxyType := fs.String("proxy-instance-type", "c8g.2xlarge", "EC2 instance type for the proxy")
-	clientSGs := fs.String("client-sg", "", "comma-separated security groups allowed to connect (default: whoever can reach the primary on 5432)")
-	bucket := fs.String("artifact-bucket", "", "S3 bucket for the valkey-pg binary (default: a private valkey-pg-artifacts-<account>-<region> bucket, created if missing)")
-	binary := fs.String("binary", "dist/valkey-pg-linux-arm64", "linux/arm64 valkey-pg binary to deploy")
-	maxStale := fs.Duration("max-staleness", 2*time.Second, "freshness window: each table's cached results refresh at most this often; a connection that writes through valkey-pg reads its own writes (0 = invalidate on every commit)")
-	ttl := fs.Duration("ttl", 10*time.Minute, "backstop TTL for cached results")
-	l1mb := fs.Int("l1-mb", 0, "optional in-process cache tier (MB)")
-	yes := fs.Bool("yes", false, "don't ask before creating resources (listed before anything is created)")
-	allowReboot := fs.Bool("allow-reboot", false, "with --yes: allow setting rds.logical_replication and rebooting the primary without a prompt")
-	region := fs.String("region", os.Getenv("AWS_REGION"), "AWS region")
+	o := &addOpts{}
+	fs.StringVar(&o.source, "source", "", "RDS for PostgreSQL DB instance, or Aurora PostgreSQL DB cluster (or one of its instances)")
+	fs.StringVar(&o.upstream, "upstream", "", "any other PostgreSQL primary as host:port (self-managed, other clouds over a VPN); needs --name, --subnet-id, --db, --db-secret-arn")
+	fs.StringVar(&o.name, "name", "", "replica name (default <source>-valkey; required with --upstream)")
+	fs.StringVar(&o.dbSecret, "db-secret-arn", "", "Secrets Manager secret {username,password} for a role with REPLICATION (rds_replication on RDS and Aurora) and CREATE on the database (default with --source: the RDS-managed master secret)")
+	fs.StringVar(&o.dbName, "db", "", "database to serve (default with --source: the instance's DBName or the cluster's DatabaseName)")
+	fs.StringVar(&o.nodeType, "node-type", "cache.r8g.xlarge", "ElastiCache node type")
+	fs.StringVar(&o.vkVersion, "valkey-version", "", "Valkey engine version (default: latest)")
+	fs.StringVar(&o.proxyType, "proxy-instance-type", "c8g.2xlarge", "EC2 instance type for the proxy")
+	fs.StringVar(&o.clientSGs, "client-sg", "", "comma-separated security groups allowed to connect (default: whoever can reach the primary on its port; with --upstream, whoever can reach --source-sg)")
+	fs.StringVar(&o.bucket, "artifact-bucket", "", "S3 bucket for the valkey-pg binary (default: a private valkey-pg-artifacts-<account>-<region> bucket, created if missing)")
+	fs.StringVar(&o.binary, "binary", "dist/valkey-pg-linux-arm64", "linux/arm64 valkey-pg binary to deploy")
+	fs.StringVar(&o.subnetID, "subnet-id", "", "with --upstream: private subnet for the proxy host and Valkey, with a route to the primary")
+	fs.StringVar(&o.sourceSG, "source-sg", "", "with --upstream: the primary's security group, which gets one ingress rule from the proxy (default: you allow the proxy yourself)")
+	fs.StringVar(&o.upstreamCA, "upstream-ca", "", "with --upstream: PEM file with the CA that signed the primary's certificate, or system for the host's public roots (default system)")
+	fs.DurationVar(&o.maxStale, "max-staleness", 2*time.Second, "freshness window: each table's cached results refresh at most this often; a connection that writes through valkey-pg reads its own writes (0 = invalidate on every commit)")
+	fs.DurationVar(&o.ttl, "ttl", 10*time.Minute, "backstop TTL for cached results")
+	fs.IntVar(&o.l1mb, "l1-mb", 0, "optional in-process cache tier (MB)")
+	fs.BoolVar(&o.yes, "yes", false, "don't ask before creating resources (listed before anything is created)")
+	fs.BoolVar(&o.allowReboot, "allow-reboot", false, "with --yes: allow setting rds.logical_replication and rebooting the primary (the writer, on Aurora) without a prompt; --upstream never reboots")
+	fs.StringVar(&o.region, "region", os.Getenv("AWS_REGION"), "AWS region")
 	_ = fs.Parse(args)
-	if *source == "" {
-		return errors.New("--source is required")
-	}
-	if *name == "" {
-		*name = *source + "-valkey"
-	}
-	if !nameRe.MatchString(*name) {
-		return fmt.Errorf("--name must match %s", nameRe)
-	}
-	for _, v := range []struct {
-		what, val string
-		re        *regexp.Regexp
-	}{{"--source", *source, dbInstRe}, {"--node-type", *nodeType, typeRe}, {"--proxy-instance-type", *proxyType, typeRe}} {
-		if err := check(v.what, v.val, v.re); err != nil {
-			return err
-		}
+	if err := o.validate(); err != nil {
+		return err
 	}
 	ctx := context.Background()
-	c, err := newClients(ctx, *region)
+	c, err := newClients(ctx, o.region)
 	if err != nil {
 		return err
 	}
@@ -163,157 +156,83 @@ func cmdAdd(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(*binary); err != nil {
-		return fmt.Errorf("binary %s: %w (build with: make dist)", *binary, err)
+	if _, err := os.Stat(o.binary); err != nil {
+		return fmt.Errorf("binary %s: %w (build with: make dist)", o.binary, err)
 	}
 
-	fmt.Printf("\nAdding Valkey read replica \033[1m%s\033[0m to RDS primary \033[1m%s\033[0m (%s)\n\n", *name, *source, c.region)
-	if *bucket != "" {
-		if err := check("--artifact-bucket", *bucket, bucketRe); err != nil {
+	if o.upstream != "" {
+		fmt.Printf("\nAdding Valkey read replica \033[1m%s\033[0m to PostgreSQL primary \033[1m%s\033[0m (%s)\n\n", o.name, o.upstream, c.region)
+	} else {
+		fmt.Printf("\nAdding Valkey read replica \033[1m%s\033[0m to RDS primary \033[1m%s\033[0m (%s)\n\n", o.name, o.source, c.region)
+	}
+	if o.bucket != "" {
+		if err := check("--artifact-bucket", o.bucket, bucketRe); err != nil {
 			return err
 		}
-		if _, err := c.s3.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: bucket, ExpectedBucketOwner: aws.String(account)}); err != nil {
-			return fmt.Errorf("--artifact-bucket %s is not in account %s: %w", *bucket, account, err)
+		if _, err := c.s3.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(o.bucket), ExpectedBucketOwner: aws.String(account)}); err != nil {
+			return fmt.Errorf("--artifact-bucket %s is not in account %s: %w", o.bucket, account, err)
 		}
 	}
 	st := &steps{total: 8, start: time.Now()}
 
 	// 1. Source
 	t := st.begin("Inspecting source")
-	dbo, err := c.rds.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{DBInstanceIdentifier: source})
+	src, err := resolveSource(ctx, awsSource{c.rds, c.ec2}, o)
 	if err != nil {
 		return err
 	}
-	db := dbo.DBInstances[0]
-	if aws.ToString(db.Engine) != "postgres" {
-		return fmt.Errorf("%s is %s; valkey-pg supports RDS for PostgreSQL", *source, aws.ToString(db.Engine))
-	}
-	if db.ReadReplicaSourceDBInstanceIdentifier != nil {
-		return fmt.Errorf("%s is itself a read replica; point --source at the primary", *source)
-	}
-	if *dbName == "" {
-		*dbName = aws.ToString(db.DBName)
-	}
-	if *dbSecret == "" {
-		if db.MasterUserSecret == nil {
-			return errors.New("--db-secret-arn is required (instance has no RDS-managed master secret)")
-		}
-		*dbSecret = aws.ToString(db.MasterUserSecret.SecretArn)
-	}
-	if err := check("--db", *dbName, identRe); err != nil {
-		return err
-	}
-	if err := check("--db-secret-arn", *dbSecret, secretArnRe); err != nil {
-		return err
-	}
-	if err := check("primary endpoint", aws.ToString(db.Endpoint.Address), hostRe); err != nil {
-		return err
-	}
-	vpcID := aws.ToString(db.DBSubnetGroup.VpcId)
-	az := aws.ToString(db.AvailabilityZone)
-	var subnets []string
-	var azSubnet string
-	for _, sn := range db.DBSubnetGroup.Subnets {
-		subnets = append(subnets, aws.ToString(sn.SubnetIdentifier))
-		if aws.ToString(sn.SubnetAvailabilityZone.Name) == az && azSubnet == "" {
-			azSubnet = aws.ToString(sn.SubnetIdentifier)
-		}
-	}
-	var dbSGs []string
-	for _, g := range db.VpcSecurityGroups {
-		dbSGs = append(dbSGs, aws.ToString(g.VpcSecurityGroupId))
-	}
-	st.ok(t, fmt.Sprintf("postgres %s, %s, %s, db=%s", aws.ToString(db.EngineVersion), aws.ToString(db.DBInstanceClass), az, *dbName))
+	st.ok(t, src.detail)
 
 	// 2. Logical replication
 	t = st.begin("Checking logical replication")
-	pg := aws.ToString(db.DBParameterGroups[0].DBParameterGroupName)
-	val, err := dbParam(ctx, c, pg, "rds.logical_replication")
-	if err != nil {
-		return err
-	}
-	applied := aws.ToString(db.DBParameterGroups[0].ParameterApplyStatus) == "in-sync"
-	if val == "1" && applied {
-		st.ok(t, "already on")
-	} else {
-		if val == "1" {
-			// Set but not applied, or the group has other pending changes:
-			// a reboot applies every pending change, not only ours.
-			fmt.Printf("\n      rds.logical_replication is 1 in %q, but the group reports %q.\n", pg, aws.ToString(db.DBParameterGroups[0].ParameterApplyStatus))
-			fmt.Printf("      A reboot applies every pending parameter change in that group, not only this one.\n")
-		}
-		fmt.Println()
-		fmt.Printf("\n      \033[33mLogical replication is off on %s.\033[0m The Valkey replica keeps itself fresh\n", *source)
-		fmt.Printf("      from the primary's change stream, which needs rds.logical_replication=1.\n")
-		fmt.Printf("      This sets it in parameter group %q and \033[1mreboots %s\033[0m\n", pg, *source)
-		fmt.Printf("      (typically 1-3 minutes during which the primary rejects connections).\n")
-		fmt.Printf("      Other instances using %q get the change at their next reboot.\n\n", pg)
-		if strings.HasPrefix(pg, "default.") {
-			return fmt.Errorf("%s uses default parameter group %s, which can't be modified: create a custom group, attach it, then re-run", *source, pg)
-		}
-		switch {
-		case *yes && !*allowReboot:
-			return errors.New("the primary needs a reboot: re-run with --allow-reboot to approve it, or without --yes to be asked")
-		case !*yes && !confirm("      Change the parameter and reboot now?"):
-			return errors.New("aborted: logical replication is required")
-		}
-		if val != "1" {
-			_, err = c.rds.ModifyDBParameterGroup(ctx, &rds.ModifyDBParameterGroupInput{
-				DBParameterGroupName: aws.String(pg),
-				Parameters:           []rdst.Parameter{{ParameterName: aws.String("rds.logical_replication"), ParameterValue: aws.String("1"), ApplyMethod: rdst.ApplyMethodPendingReboot}},
-			})
-			if err != nil {
-				return err
-			}
-			time.Sleep(5 * time.Second)
-		}
-		t2 := time.Now()
-		fmt.Printf("      rebooting %s ... ", *source)
-		// A parameter change can put the instance in "modifying" for a moment.
-		if err := rds.NewDBInstanceAvailableWaiter(c.rds).Wait(ctx, &rds.DescribeDBInstancesInput{DBInstanceIdentifier: source}, 20*time.Minute); err != nil {
+	switch src.kind {
+	case kindUpstream:
+		st.ok(t, "can't be read from here; step 8 checks it")
+		printUpstreamNeeds(o)
+	default:
+		if err := ensureLogicalReplication(ctx, c, src, o, st, t); err != nil {
 			return err
 		}
-		if _, err := c.rds.RebootDBInstance(ctx, &rds.RebootDBInstanceInput{DBInstanceIdentifier: source}); err != nil {
-			return err
-		}
-		time.Sleep(20 * time.Second)
-		if err := rds.NewDBInstanceAvailableWaiter(c.rds).Wait(ctx, &rds.DescribeDBInstancesInput{DBInstanceIdentifier: source}, 20*time.Minute); err != nil {
-			return err
-		}
-		fmt.Printf("\033[32m✓\033[0m back after %s\n", time.Since(t2).Round(time.Second))
 	}
 
 	// Nothing billable exists yet: list what will be created and ask.
-	autoBucket := *bucket == ""
-	bucketLine := *bucket
+	autoBucket := o.bucket == ""
+	bucketLine := o.bucket
 	if autoBucket {
-		*bucket = artifactBucketName(account, c.region) // created at step 6, after approval
-		bucketLine = *bucket + " (private, created if missing)"
+		o.bucket = artifactBucketName(account, c.region) // created at step 6, after approval
+		bucketLine = o.bucket + " (private, created if missing)"
 	}
-	fmt.Printf("\n      This creates, tagged valkey-pg-replica=%s:\n", *name)
-	fmt.Printf("        - ElastiCache for Valkey %s, one node, TLS + AUTH, in %s\n", *nodeType, aws.ToString(db.AvailabilityZone))
-	fmt.Printf("        - EC2 %s proxy host (no public IP), two security groups, an IAM role\n", *proxyType)
-	fmt.Printf("        - Secrets Manager secret valkey-pg/%s/valkey, S3 bucket %s\n", *name, bucketLine)
-	fmt.Printf("        - on %s: one security-group rule, publication %s, event trigger valkey_pg_ddl, schema valkey_pg\n\n", *source, publicationName(*name))
-	if !*yes && !confirm("      Create these resources?") {
+	fmt.Printf("\n      This creates, tagged valkey-pg-replica=%s:\n", o.name)
+	fmt.Printf("        - ElastiCache for Valkey %s, one node, TLS + AUTH, in %s\n", o.nodeType, src.az)
+	fmt.Printf("        - EC2 %s proxy host (no public IP), two security groups, an IAM role\n", o.proxyType)
+	fmt.Printf("        - Secrets Manager secret valkey-pg/%s/valkey, S3 bucket %s\n", o.name, bucketLine)
+	switch {
+	case src.kind != kindUpstream:
+		fmt.Printf("        - on %s: one security-group rule, publication %s, event trigger valkey_pg_ddl, schema valkey_pg\n\n", src.id, publicationName(o.name))
+	case len(src.dbSGs) > 0:
+		fmt.Printf("        - on %s: one rule in security group %s, publication %s, event trigger valkey_pg_ddl, schema valkey_pg\n\n", src.id, src.dbSGs[0], publicationName(o.name))
+	default:
+		fmt.Printf("        - on %s: publication %s, event trigger valkey_pg_ddl, schema valkey_pg (no network change: you allow the proxy)\n\n", src.id, publicationName(o.name))
+	}
+	if !o.yes && !confirm("      Create these resources?") {
 		return errors.New("aborted")
 	}
 
 	// 3. Network
 	if existing, err := c.ec2.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{Filters: []ec2t.Filter{
-		{Name: aws.String("tag:valkey-pg-replica"), Values: []string{*name}}}}); err == nil && len(existing.SecurityGroups) > 0 {
-		return fmt.Errorf("a replica named %s already exists or was partly created; run `valkey-pg remove --name %s` first", *name, *name)
+		{Name: aws.String("tag:valkey-pg-replica"), Values: []string{o.name}}}}); err == nil && len(existing.SecurityGroups) > 0 {
+		return fmt.Errorf("a replica named %s already exists or was partly created; run `valkey-pg remove --name %s` first", o.name, o.name)
 	}
-	dbPort := aws.ToInt32(db.Endpoint.Port)
+	dbPort := src.port
 	t = st.begin("Creating security groups")
-	if *clientSGs == "" {
-		srcs, err := sgSourcesOn(ctx, c, dbSGs, dbPort)
+	if o.clientSGs == "" {
+		srcs, err := sgSourcesOn(ctx, c, src.dbSGs, dbPort)
 		if err != nil {
 			return err
 		}
-		*clientSGs = strings.Join(srcs, ",")
+		o.clientSGs = strings.Join(srcs, ",")
 	}
-	clients := splitNonEmpty(*clientSGs)
+	clients := splitNonEmpty(o.clientSGs)
 	if len(clients) == 0 {
 		return errors.New("no client security groups found; pass --client-sg")
 	}
@@ -322,19 +241,20 @@ func cmdAdd(args []string) error {
 			return err
 		}
 	}
-	proxySG, err := createSG(ctx, c, vpcID, "valkey-pg-"+*name+"-proxy", "valkey-pg Valkey replica proxy: Postgres wire protocol from app SGs only", *name, *source)
+	extra := sourceTags(src)
+	proxySG, err := createSG(ctx, c, src.vpcID, "valkey-pg-"+o.name+"-proxy", "valkey-pg Valkey replica proxy: Postgres wire protocol from app SGs only", o.name, src.id, extra...)
 	if err != nil {
 		return err
 	}
-	valkeySG, err := createSG(ctx, c, vpcID, "valkey-pg-"+*name+"-valkey", "valkey-pg Valkey cache: only the valkey-pg proxy", *name, *source)
+	valkeySG, err := createSG(ctx, c, src.vpcID, "valkey-pg-"+o.name+"-valkey", "valkey-pg Valkey cache: only the valkey-pg proxy", o.name, src.id, extra...)
 	if err != nil {
 		return err
 	}
 	var perms []ec2t.IpPermission
-	for _, src := range clients {
+	for _, g := range clients {
 		perms = append(perms,
-			ec2t.IpPermission{IpProtocol: aws.String("tcp"), FromPort: aws.Int32(5432), ToPort: aws.Int32(5432), UserIdGroupPairs: []ec2t.UserIdGroupPair{{GroupId: aws.String(src), Description: aws.String("app clients")}}},
-			ec2t.IpPermission{IpProtocol: aws.String("tcp"), FromPort: aws.Int32(9187), ToPort: aws.Int32(9187), UserIdGroupPairs: []ec2t.UserIdGroupPair{{GroupId: aws.String(src), Description: aws.String("valkey-pg status (metrics only)")}}})
+			ec2t.IpPermission{IpProtocol: aws.String("tcp"), FromPort: aws.Int32(5432), ToPort: aws.Int32(5432), UserIdGroupPairs: []ec2t.UserIdGroupPair{{GroupId: aws.String(g), Description: aws.String("app clients")}}},
+			ec2t.IpPermission{IpProtocol: aws.String("tcp"), FromPort: aws.Int32(9187), ToPort: aws.Int32(9187), UserIdGroupPairs: []ec2t.UserIdGroupPair{{GroupId: aws.String(g), Description: aws.String("valkey-pg status (metrics only)")}}})
 	}
 	if _, err := c.ec2.AuthorizeSecurityGroupIngress(ctx, &ec2.AuthorizeSecurityGroupIngressInput{GroupId: aws.String(proxySG), IpPermissions: perms}); err != nil {
 		return err
@@ -342,53 +262,60 @@ func cmdAdd(args []string) error {
 	if err := allowFromSG(ctx, c, valkeySG, proxySG, 6379, "valkey-pg proxy"); err != nil {
 		return err
 	}
-	if err := allowFromSG(ctx, c, dbSGs[0], proxySG, dbPort, "valkey-pg replica "+*name); err != nil {
-		return err
+	if len(src.dbSGs) > 0 {
+		if err := allowFromSG(ctx, c, src.dbSGs[0], proxySG, dbPort, "valkey-pg replica "+o.name); err != nil {
+			return err
+		}
+		st.ok(t, fmt.Sprintf("proxy %s (from %s), valkey %s, primary SG %s += proxy", proxySG, strings.Join(clients, ","), valkeySG, src.dbSGs[0]))
+	} else {
+		st.ok(t, fmt.Sprintf("proxy %s (from %s), valkey %s, primary not changed", proxySG, strings.Join(clients, ","), valkeySG))
+		fmt.Printf("\n      Allow TCP %d to %s from security group %s if the primary is in this VPC\n", dbPort, src.host, proxySG)
+		fmt.Printf("      or a peered one, or from the NAT address of %s if it has a public endpoint.\n", src.proxySubnet)
+		fmt.Printf("      Step 8 waits for that, so do it now.\n\n")
 	}
-	st.ok(t, fmt.Sprintf("proxy %s (from %s), valkey %s, primary SG %s += proxy", proxySG, strings.Join(clients, ","), valkeySG, dbSGs[0]))
 
 	// 4. Valkey
 	t = st.begin("Creating ElastiCache for Valkey (TLS + AUTH)")
-	if *vkVersion == "" {
-		*vkVersion, err = latestValkey(ctx, c)
+	if o.vkVersion == "" {
+		o.vkVersion, err = latestValkey(ctx, c)
 		if err != nil {
 			return err
 		}
 	}
 	token := randToken(40)
-	secretName := "valkey-pg/" + *name + "/valkey"
+	secretName := "valkey-pg/" + o.name + "/valkey"
 	secretValue := fmt.Sprintf(`{"password":%q}`, token)
 	sec, err := c.sm.CreateSecret(ctx, &secretsmanager.CreateSecretInput{
 		Name:         aws.String(secretName),
-		Description:  aws.String("valkey-pg replica " + *name + ": Valkey AUTH token"),
+		Description:  aws.String("valkey-pg replica " + o.name + ": Valkey AUTH token"),
 		SecretString: aws.String(secretValue),
-		Tags:         []smt.Tag{{Key: aws.String("valkey-pg-replica"), Value: name}, {Key: aws.String("project"), Value: aws.String("valkey-pg")}},
+		Tags:         []smt.Tag{{Key: aws.String("valkey-pg-replica"), Value: aws.String(o.name)}, {Key: aws.String("project"), Value: aws.String("valkey-pg")}},
 	})
 	if err != nil && strings.Contains(err.Error(), "scheduled for deletion") {
 		// Left in its recovery window by an earlier remove: reuse it if it is ours.
-		sec, err = reuseDeletedSecret(ctx, c, secretName, *name, secretValue)
+		sec, err = reuseDeletedSecret(ctx, c, secretName, o.name, secretValue)
 	}
 	if err != nil {
 		return err
 	}
-	rgID := *name
-	ectags := []ect.Tag{{Key: aws.String("valkey-pg-replica"), Value: name}, {Key: aws.String("project"), Value: aws.String("valkey-pg")}}
+	rgID := o.name
+	ectags := []ect.Tag{{Key: aws.String("valkey-pg-replica"), Value: aws.String(o.name)}, {Key: aws.String("project"), Value: aws.String("valkey-pg")}}
 	_, err = c.ec.CreateCacheSubnetGroup(ctx, &elasticache.CreateCacheSubnetGroupInput{
-		CacheSubnetGroupName: aws.String("valkey-pg-" + *name), CacheSubnetGroupDescription: aws.String("valkey-pg " + *name), SubnetIds: subnets, Tags: ectags,
+		CacheSubnetGroupName: aws.String("valkey-pg-" + o.name), CacheSubnetGroupDescription: aws.String("valkey-pg " + o.name), SubnetIds: src.subnets, Tags: ectags,
 	})
 	if err != nil {
 		return err
 	}
 	_, err = c.ec.CreateReplicationGroup(ctx, &elasticache.CreateReplicationGroupInput{
 		ReplicationGroupId:          aws.String(rgID),
-		ReplicationGroupDescription: aws.String("valkey-pg Valkey read replica for " + *source),
+		ReplicationGroupDescription: aws.String("valkey-pg Valkey read replica for " + src.id),
 		Engine:                      aws.String("valkey"),
-		EngineVersion:               vkVersion,
-		CacheNodeType:               nodeType,
+		EngineVersion:               aws.String(o.vkVersion),
+		CacheNodeType:               aws.String(o.nodeType),
 		NumCacheClusters:            aws.Int32(1),
-		CacheSubnetGroupName:        aws.String("valkey-pg-" + *name),
+		CacheSubnetGroupName:        aws.String("valkey-pg-" + o.name),
 		SecurityGroupIds:            []string{valkeySG},
-		PreferredCacheClusterAZs:    []string{az},
+		PreferredCacheClusterAZs:    []string{src.az},
 		TransitEncryptionEnabled:    aws.Bool(true),
 		AtRestEncryptionEnabled:     aws.Bool(true),
 		AuthToken:                   aws.String(token),
@@ -399,8 +326,8 @@ func cmdAdd(args []string) error {
 	}
 
 	// 5. IAM (in parallel with cache creation)
-	roleName := "valkey-pg-" + *name + "-proxy"
-	if err := createProxyRole(ctx, c, roleName, *name, []string{*dbSecret, aws.ToString(sec.ARN)}, *bucket, account); err != nil {
+	roleName := "valkey-pg-" + o.name + "-proxy"
+	if err := createProxyRole(ctx, c, roleName, o.name, []string{o.dbSecret, aws.ToString(sec.ARN)}, o.bucket, account); err != nil {
 		return err
 	}
 	if err := elasticache.NewReplicationGroupAvailableWaiter(c.ec).Wait(ctx, &elasticache.DescribeReplicationGroupsInput{ReplicationGroupId: aws.String(rgID)}, 30*time.Minute); err != nil {
@@ -414,7 +341,7 @@ func cmdAdd(args []string) error {
 	if err := check("valkey endpoint", vkEndpoint, hostRe); err != nil {
 		return err
 	}
-	st.ok(t, fmt.Sprintf("valkey %s %s", *vkVersion, *nodeType))
+	st.ok(t, fmt.Sprintf("valkey %s %s", o.vkVersion, o.nodeType))
 	t = st.begin("Created IAM role for the proxy")
 	st.ok(t, roleName+" (SSM, read 2 secrets, read binary)")
 
@@ -425,18 +352,24 @@ func cmdAdd(args []string) error {
 		}
 	}
 	t = st.begin("Uploading valkey-pg binary")
-	key := "valkey-pg/" + *name + "/valkey-pg"
-	bin, err := os.ReadFile(*binary)
+	key := "valkey-pg/" + o.name + "/valkey-pg"
+	bin, err := os.ReadFile(o.binary)
 	if err != nil {
 		return err
 	}
-	sum := sha256.Sum256(bin)
-	binSHA := hex.EncodeToString(sum[:])
-	_, err = c.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: bytes.NewReader(bin), ExpectedBucketOwner: aws.String(account)})
+	binSHA, err := putArtifact(ctx, c, o.bucket, key, account, bin)
 	if err != nil {
 		return err
 	}
-	st.ok(t, fmt.Sprintf("s3://%s/%s", *bucket, key))
+	ca := caFor(src.kind, o.caPEM, o.name)
+	if ca.mode == caFile {
+		if ca.sha, err = putArtifact(ctx, c, o.bucket, ca.key, account, o.caPEM); err != nil {
+			return err
+		}
+		st.ok(t, fmt.Sprintf("s3://%s/%s, CA bundle %s", o.bucket, key, ca.key))
+	} else {
+		st.ok(t, fmt.Sprintf("s3://%s/%s", o.bucket, key))
+	}
 
 	// 7. Proxy host
 	t = st.begin("Launching proxy host")
@@ -446,14 +379,16 @@ func cmdAdd(args []string) error {
 	}
 	// The proxy host has no public IP and sits in a private subnet; its security
 	// group admits 5432/9187 only from the client security groups above.
-	serveArgs := fmt.Sprintf("--publication %s --listen 0.0.0.0:5432 --status-listen 0.0.0.0:9187 --upstream %s:%d --upstream-ca /opt/valkey-pg/rds-ca.pem --db %s --db-secret-arn %s --valkey %s:6379 --valkey-tls --valkey-secret-arn %s --ttl %s --max-staleness %s --l1-mb %d --region %s",
-		publicationName(*name), aws.ToString(db.Endpoint.Address), aws.ToInt32(db.Endpoint.Port), *dbName, *dbSecret, vkEndpoint, aws.ToString(sec.ARN), ttl, maxStale, *l1mb, c.region)
-	ud := userData(*bucket, key, c.region, account, binSHA, serveArgs)
+	sargs := serveArgs(publicationName(o.name), src.host, src.port, ca.path(), o.dbName, o.dbSecret, vkEndpoint, aws.ToString(sec.ARN), o.ttl, o.maxStale, o.l1mb, c.region)
+	ud := userData(o.bucket, key, c.region, account, binSHA, sargs, ca)
+	instTags := append([]ec2t.Tag{
+		tag("Name", "valkey-pg-"+o.name), tag("valkey-pg-replica", o.name), tag("valkey-pg-source", src.id), tag("project", "valkey-pg"),
+		tag("valkey-pg-db", o.dbName), tag("valkey-pg-db-secret", o.dbSecret), tag("valkey-pg-bucket", o.bucket)}, extra...)
 	var inst *ec2.RunInstancesOutput
 	for attempt := 0; attempt < 10; attempt++ { // instance profile propagation is eventually consistent
 		inst, err = c.ec2.RunInstances(ctx, &ec2.RunInstancesInput{
-			ImageId: ami.Parameter.Value, InstanceType: ec2t.InstanceType(*proxyType), MinCount: aws.Int32(1), MaxCount: aws.Int32(1),
-			NetworkInterfaces: []ec2t.InstanceNetworkInterfaceSpecification{{DeviceIndex: aws.Int32(0), SubnetId: aws.String(azSubnet),
+			ImageId: ami.Parameter.Value, InstanceType: ec2t.InstanceType(o.proxyType), MinCount: aws.Int32(1), MaxCount: aws.Int32(1),
+			NetworkInterfaces: []ec2t.InstanceNetworkInterfaceSpecification{{DeviceIndex: aws.Int32(0), SubnetId: aws.String(src.proxySubnet),
 				Groups: []string{proxySG}, AssociatePublicIpAddress: aws.Bool(false), DeleteOnTermination: aws.Bool(true)}},
 			IamInstanceProfile: &ec2t.IamInstanceProfileSpecification{Name: aws.String(roleName)},
 			MetadataOptions:    &ec2t.InstanceMetadataOptionsRequest{HttpTokens: ec2t.HttpTokensStateRequired},
@@ -461,9 +396,7 @@ func cmdAdd(args []string) error {
 			UserData:           aws.String(base64.StdEncoding.EncodeToString([]byte(ud))),
 			BlockDeviceMappings: []ec2t.BlockDeviceMapping{{DeviceName: aws.String("/dev/xvda"),
 				Ebs: &ec2t.EbsBlockDevice{VolumeSize: aws.Int32(20), VolumeType: ec2t.VolumeTypeGp3, Encrypted: aws.Bool(true)}}},
-			TagSpecifications: []ec2t.TagSpecification{{ResourceType: ec2t.ResourceTypeInstance, Tags: []ec2t.Tag{
-				tag("Name", "valkey-pg-"+*name), tag("valkey-pg-replica", *name), tag("valkey-pg-source", *source), tag("project", "valkey-pg"),
-				tag("valkey-pg-db", *dbName), tag("valkey-pg-db-secret", *dbSecret), tag("valkey-pg-bucket", *bucket)}}},
+			TagSpecifications: []ec2t.TagSpecification{{ResourceType: ec2t.ResourceTypeInstance, Tags: instTags}},
 		})
 		if err == nil || !strings.Contains(err.Error(), "Invalid IAM Instance Profile") {
 			break
@@ -482,33 +415,197 @@ func cmdAdd(args []string) error {
 		return err
 	}
 	host := aws.ToString(io.Reservations[0].Instances[0].PrivateDnsName)
-	st.ok(t, fmt.Sprintf("%s %s %s", iid, *proxyType, host))
+	st.ok(t, fmt.Sprintf("%s %s %s", iid, o.proxyType, host))
 
 	// 8. Ready
 	t = st.begin("Waiting for the change stream")
-	var sd statusDoc
-	deadline := time.Now().Add(10 * time.Minute)
-	for {
-		out, err := ssmRun(ctx, c, iid, []string{"curl -s --max-time 2 localhost:9187/status"}, 60*time.Second)
-		if err == nil && json.Unmarshal([]byte(out), &sd) == nil && sd.Ready {
-			break
-		}
-		if time.Now().After(deadline) {
-			logs, _ := ssmRun(ctx, c, iid, []string{"journalctl -u valkey-pg --no-pager -n 30; tail -20 /var/log/cloud-init-output.log"}, 60*time.Second)
-			return fmt.Errorf("proxy did not become ready; last logs:\n%s", logs)
-		}
-		time.Sleep(10 * time.Second)
+	sd, err := waitReady(ctx, c, iid, o)
+	if err != nil {
+		return err
 	}
 	st.ok(t, fmt.Sprintf("%d tables cacheable of %d, applied LSN %s", sd.TablesCachable, sd.TablesKnown, sd.AppliedLSN))
 
-	fmt.Printf("\n\033[1mValkey read replica %s is ready\033[0m  (%s total)\n\n", *name, time.Since(st.start).Round(time.Second))
+	fmt.Printf("\n\033[1mValkey read replica %s is ready\033[0m  (%s total)\n\n", o.name, time.Since(st.start).Round(time.Second))
 	fmt.Printf("  Endpoint   %s:5432\n", host)
-	fmt.Printf("  Connect    postgres://<user>@%s:5432/%s?sslmode=require\n", host, *dbName)
-	fmt.Printf("  Freshness  %s\n", freshnessLine(*maxStale))
+	fmt.Printf("  Connect    postgres://<user>@%s:5432/%s?sslmode=require\n", host, o.dbName)
+	fmt.Printf("  Freshness  %s\n", freshnessLine(o.maxStale))
+	if sd.CDC["ddl_trigger_missing"] > 0 {
+		fmt.Printf("  Schema     the DDL event trigger needs superuser and isn't installed: after a schema change\n")
+		fmt.Printf("             on the primary, restart valkey-pg or cached results can last up to --ttl (%s)\n", o.ttl)
+	}
 	fmt.Printf("\n  Swap this in wherever you use your read replica endpoint. Writes can keep going to the primary,\n")
 	fmt.Printf("  or through this endpoint (it forwards them and keeps read-your-writes per connection).\n")
-	fmt.Printf("\n  valkey-pg status --name %s     valkey-pg remove --name %s\n\n", *name, *name)
+	fmt.Printf("\n  valkey-pg status --name %s     valkey-pg remove --name %s\n\n", o.name, o.name)
 	return nil
+}
+
+// ensureLogicalReplication turns on rds.logical_replication on an RDS DB
+// instance or Aurora cluster, rebooting only with approval.
+func ensureLogicalReplication(ctx context.Context, c *clients, src *pgSource, o *addOpts, st *steps, t time.Time) error {
+	cluster := src.kind == kindAuroraCluster
+	pg := src.paramGroup
+	var val string
+	var err error
+	if cluster {
+		val, err = clusterParam(ctx, c.rds, pg, "rds.logical_replication")
+	} else {
+		val, err = dbParam(ctx, c.rds, pg, "rds.logical_replication")
+	}
+	if err != nil {
+		return err
+	}
+	if val == "1" && src.applyStatus == "in-sync" {
+		st.ok(t, "already on")
+		return nil
+	}
+	if val == "1" {
+		// Set but not applied, or the group has other pending changes:
+		// a reboot applies every pending parameter change, not only ours.
+		who := "the group"
+		if cluster {
+			who = "writer " + src.writer
+		}
+		fmt.Printf("\n      rds.logical_replication is 1 in %q, but %s reports %q.\n", pg, who, src.applyStatus)
+		fmt.Printf("      A reboot applies every pending parameter change in that group, not only this one.\n")
+	}
+	fmt.Println()
+	fmt.Printf("\n      \033[33mLogical replication is off on %s.\033[0m The Valkey replica keeps itself fresh\n", src.id)
+	fmt.Printf("      from the primary's change stream, which needs rds.logical_replication=1.\n")
+	if cluster {
+		fmt.Printf("      This sets it in DB cluster parameter group %q and \033[1mreboots writer %s\033[0m\n", pg, src.writer)
+		fmt.Printf("      (typically 1-3 minutes during which the cluster endpoint rejects connections).\n")
+		fmt.Printf("      Readers stay up on Aurora versions with read availability. Other clusters\n")
+		fmt.Printf("      using %q get the change at their next reboot.\n\n", pg)
+		if strings.HasPrefix(pg, "default.") {
+			return fmt.Errorf("%s uses default DB cluster parameter group %s, which can't be modified: create a custom DB cluster parameter group, attach it, then re-run", src.id, pg)
+		}
+	} else {
+		fmt.Printf("      This sets it in parameter group %q and \033[1mreboots %s\033[0m\n", pg, src.id)
+		fmt.Printf("      (typically 1-3 minutes during which the primary rejects connections).\n")
+		fmt.Printf("      Other instances using %q get the change at their next reboot.\n\n", pg)
+		if strings.HasPrefix(pg, "default.") {
+			return fmt.Errorf("%s uses default parameter group %s, which can't be modified: create a custom group, attach it, then re-run", src.id, pg)
+		}
+	}
+	switch {
+	case o.yes && !o.allowReboot:
+		return errors.New("the primary needs a reboot: re-run with --allow-reboot to approve it, or without --yes to be asked")
+	case !o.yes && !confirm("      Change the parameter and reboot now?"):
+		return errors.New("aborted: logical replication is required")
+	}
+	if val != "1" {
+		in := []rdst.Parameter{{ParameterName: aws.String("rds.logical_replication"), ParameterValue: aws.String("1"), ApplyMethod: rdst.ApplyMethodPendingReboot}}
+		if cluster {
+			_, err = c.rds.ModifyDBClusterParameterGroup(ctx, &rds.ModifyDBClusterParameterGroupInput{DBClusterParameterGroupName: aws.String(pg), Parameters: in})
+		} else {
+			_, err = c.rds.ModifyDBParameterGroup(ctx, &rds.ModifyDBParameterGroupInput{DBParameterGroupName: aws.String(pg), Parameters: in})
+		}
+		if err != nil {
+			return err
+		}
+		if cluster {
+			// A reboot before the writer sees the change would not apply it.
+			_, _ = waitWriterParamStatus(ctx, c, src, "pending-reboot", 2*time.Minute)
+		} else {
+			time.Sleep(5 * time.Second)
+		}
+	}
+	t2 := time.Now()
+	fmt.Printf("      rebooting %s ... ", src.writer)
+	// A parameter change can put the instance in "modifying" for a moment.
+	if err := rds.NewDBInstanceAvailableWaiter(c.rds).Wait(ctx, &rds.DescribeDBInstancesInput{DBInstanceIdentifier: aws.String(src.writer)}, 20*time.Minute); err != nil {
+		return err
+	}
+	if _, err := c.rds.RebootDBInstance(ctx, &rds.RebootDBInstanceInput{DBInstanceIdentifier: aws.String(src.writer)}); err != nil {
+		return err
+	}
+	time.Sleep(20 * time.Second)
+	if err := rds.NewDBInstanceAvailableWaiter(c.rds).Wait(ctx, &rds.DescribeDBInstancesInput{DBInstanceIdentifier: aws.String(src.writer)}, 20*time.Minute); err != nil {
+		return err
+	}
+	if cluster {
+		if s, err := waitWriterParamStatus(ctx, c, src, "in-sync", 5*time.Minute); err != nil || s != "in-sync" {
+			return fmt.Errorf("writer %s still reports %q for %s after the reboot (%v): check the cluster, then re-run", src.writer, s, pg, err)
+		}
+	}
+	fmt.Printf("\033[32m✓\033[0m back after %s\n", time.Since(t2).Round(time.Second))
+	return nil
+}
+
+// waitWriterParamStatus polls the writer's DB cluster parameter group status
+// until it reads want or the timeout passes, and returns the last status seen.
+func waitWriterParamStatus(ctx context.Context, c *clients, src *pgSource, want string, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	last := ""
+	for {
+		co, err := c.rds.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{DBClusterIdentifier: aws.String(src.id)})
+		if err != nil {
+			return last, err
+		}
+		for _, m := range co.DBClusters[0].DBClusterMembers {
+			if aws.ToString(m.DBInstanceIdentifier) == src.writer {
+				last = aws.ToString(m.DBClusterParameterGroupStatus)
+			}
+		}
+		if last == want || time.Now().After(deadline) {
+			return last, nil
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+
+// printUpstreamNeeds lists what an --upstream primary must already have:
+// valkey-pg can't read or change its settings from the operator's machine.
+func printUpstreamNeeds(o *addOpts) {
+	fmt.Printf("\n      valkey-pg never changes settings on %s and never restarts it. Step 8 needs:\n", o.upstream)
+	fmt.Printf("        - wal_level=logical (changing it takes a PostgreSQL restart)\n")
+	fmt.Printf("        - the role in %s with REPLICATION and CREATE on database %s\n", o.dbSecret, o.dbName)
+	fmt.Printf("        - optionally superuser for that role, for the DDL event trigger that flushes the cache on schema changes\n")
+	fmt.Printf("        - TLS that verifies against %s for host %s\n", caLabel(o.upstreamCA), o.upHost)
+	fmt.Printf("      If one is missing, step 8 stops and names it.\n")
+}
+
+func caLabel(ca string) string {
+	if ca == "system" {
+		return "the system roots"
+	}
+	return ca
+}
+
+// waitReady polls the proxy's status until the change stream runs. A blocker
+// seen twice in a row stops the wait early: those need a fix on the primary.
+func waitReady(ctx context.Context, c *clients, iid string, o *addOpts) (statusDoc, error) {
+	var sd statusDoc
+	deadline := time.Now().Add(10 * time.Minute)
+	seen := ""
+	for {
+		sd = statusDoc{}
+		out, err := ssmRun(ctx, c, iid, []string{"curl -s --max-time 2 localhost:9187/status"}, 60*time.Second)
+		if err == nil && json.Unmarshal([]byte(out), &sd) == nil {
+			if sd.Ready {
+				return sd, nil
+			}
+			if b := sd.CDCBlocker; b != "" && b != cdc.BlockerUnreachable && b == seen {
+				return sd, notReady(ctx, c, iid, o, b, 10)
+			}
+			seen = sd.CDCBlocker
+		}
+		if time.Now().After(deadline) {
+			return sd, notReady(ctx, c, iid, o, sd.CDCBlocker, 30)
+		}
+		time.Sleep(10 * time.Second)
+	}
+}
+
+func notReady(ctx context.Context, c *clients, iid string, o *addOpts, blocker string, lines int) error {
+	logs, _ := ssmRun(ctx, c, iid, []string{fmt.Sprintf("journalctl -u valkey-pg --no-pager -n %d; tail -20 /var/log/cloud-init-output.log", lines)}, 60*time.Second)
+	if blocker == "" {
+		return fmt.Errorf("proxy did not become ready; last logs:\n%s", logs)
+	}
+	return fmt.Errorf("proxy did not become ready: %s\n"+
+		"  The proxy keeps retrying, so after the fix `valkey-pg status --name %s` shows ready.\n"+
+		"  To undo everything instead, run `valkey-pg remove --name %s`. Last logs:\n%s",
+		cdc.Hint(blocker), o.name, o.name, logs)
 }
 
 func freshnessLine(d time.Duration) string {
@@ -518,15 +615,68 @@ func freshnessLine(d time.Duration) string {
 	return fmt.Sprintf("results may lag the primary by up to %s (+ change-stream delay); a connection that writes through valkey-pg reads its own writes", d)
 }
 
-func userData(bucket, key, region, account, sha, serveArgs string) string {
+// putArtifact uploads b and returns its SHA-256, which user-data checks.
+func putArtifact(ctx context.Context, c *clients, bucket, key, account string, b []byte) (string, error) {
+	sum := sha256.Sum256(b)
+	_, err := c.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader(b), ExpectedBucketOwner: aws.String(account)})
+	return hex.EncodeToString(sum[:]), err
+}
+
+// How the proxy host gets the CA bundle that verifies the upstream.
+const (
+	caRDS    = "rds"    // the RDS global bundle, downloaded on the host
+	caFile   = "file"   // --upstream-ca, uploaded next to the binary and checksum-verified
+	caSystem = "system" // the host's system roots (public CAs)
+)
+
+type caFetch struct {
+	mode, key, sha string
+}
+
+func caFor(kind sourceKind, pemFile []byte, replica string) caFetch {
+	switch {
+	case kind != kindUpstream:
+		return caFetch{mode: caRDS}
+	case pemFile != nil:
+		return caFetch{mode: caFile, key: "valkey-pg/" + replica + "/upstream-ca.pem"}
+	}
+	return caFetch{mode: caSystem}
+}
+
+// path is the --upstream-ca value for valkey-pg serve.
+func (c caFetch) path() string {
+	switch c.mode {
+	case caRDS:
+		return "/opt/valkey-pg/rds-ca.pem"
+	case caFile:
+		return "/opt/valkey-pg/upstream-ca.pem"
+	}
+	return "system"
+}
+
+func serveArgs(pub, host string, port int32, ca, db, dbSecret, valkey, valkeySecret string, ttl, maxStale time.Duration, l1mb int, region string) string {
+	return fmt.Sprintf("--publication %s --listen 0.0.0.0:5432 --status-listen 0.0.0.0:9187 --upstream %s:%d --upstream-ca %s --db %s --db-secret-arn %s --valkey %s:6379 --valkey-tls --valkey-secret-arn %s --ttl %s --max-staleness %s --l1-mb %d --region %s",
+		pub, host, port, ca, db, dbSecret, valkey, valkeySecret, ttl, maxStale, l1mb, region)
+}
+
+func userData(bucket, key, region, account, sha, serveArgs string, ca caFetch) string {
+	var fetchCA string
+	switch ca.mode {
+	case caRDS:
+		fetchCA = "curl -fsSL --retry 10 -o /opt/valkey-pg/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem\n"
+	case caFile:
+		fetchCA = fmt.Sprintf(`for i in $(seq 1 30); do aws s3api get-object --bucket %[1]s --key %[2]s --expected-bucket-owner %[4]s --region %[3]s /opt/valkey-pg/upstream-ca.pem >/dev/null && break || sleep 5; done
+echo "%[5]s  /opt/valkey-pg/upstream-ca.pem" | sha256sum -c -
+chmod 644 /opt/valkey-pg/upstream-ca.pem
+`, bucket, ca.key, region, account, ca.sha)
+	}
 	return fmt.Sprintf(`#!/bin/bash
 set -euxo pipefail
 mkdir -p /opt/valkey-pg
 for i in $(seq 1 30); do aws s3api get-object --bucket %[1]s --key %[2]s --expected-bucket-owner %[5]s --region %[3]s /opt/valkey-pg/valkey-pg >/dev/null && break || sleep 5; done
 echo "%[6]s  /opt/valkey-pg/valkey-pg" | sha256sum -c -
 chmod 755 /opt/valkey-pg/valkey-pg
-curl -fsSL --retry 10 -o /opt/valkey-pg/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
-cat >/etc/sysctl.d/90-valkey-pg.conf <<'EOF'
+%[7]scat >/etc/sysctl.d/90-valkey-pg.conf <<'EOF'
 net.core.somaxconn = 4096
 net.ipv4.tcp_max_syn_backlog = 4096
 net.ipv4.ip_local_port_range = 10000 65000
@@ -553,7 +703,7 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable --now valkey-pg
-`, bucket, key, region, serveArgs, account, sha)
+`, bucket, key, region, serveArgs, account, sha, fetchCA)
 }
 
 // ---------- valkey-pg status ----------
@@ -611,7 +761,10 @@ func cmdStatus(args []string) error {
 	if !d.Ready {
 		state = "\033[31mnot ready (all reads forwarded to primary)\033[0m"
 	}
-	fmt.Printf("\n  %s  %s  source=%s\n", *name, state, tagVal(inst.Tags, "valkey-pg-source"))
+	fmt.Printf("\n  %s  %s  source=%s\n", *name, state, replicaFromTags(inst.Tags).label())
+	if !d.Ready && d.CDCBlocker != "" {
+		fmt.Printf("  blocked         %s\n", cdc.Hint(d.CDCBlocker))
+	}
 	fmt.Printf("  endpoint        %s:5432\n", aws.ToString(inst.PrivateDnsName))
 	fmt.Printf("  sessions        %d\n", d.Sessions)
 	fmt.Printf("  reads           %d  hit %s  miss %s  bypass %s\n", total, pct(h), pct(m), pct(bypass))
@@ -649,25 +802,45 @@ func cmdRemove(args []string) error {
 		return err
 	}
 	inst, _ := findInstance(ctx, c, *name)
-	sgs, _ := c.ec2.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{Filters: []ec2t.Filter{{Name: aws.String("tag:valkey-pg-replica"), Values: []string{*name}}}})
+	var sgs []ec2t.SecurityGroup
+	if out, err := c.ec2.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{Filters: []ec2t.Filter{{Name: aws.String("tag:valkey-pg-replica"), Values: []string{*name}}}}); err == nil {
+		sgs = out.SecurityGroups
+	}
+	tagSets := [][]ec2t.Tag{}
+	if inst != nil {
+		tagSets = append(tagSets, inst.Tags)
+	}
+	for _, g := range sgs {
+		tagSets = append(tagSets, g.Tags)
+	}
+	rs := replicaFromTags(tagSets...)
 	fmt.Printf("\nThis deletes Valkey replica %s:\n", *name)
 	if inst != nil {
 		fmt.Printf("  - EC2 proxy %s\n", aws.ToString(inst.InstanceId))
 	}
 	fmt.Printf("  - ElastiCache replication group %s and subnet group valkey-pg-%s\n", *name, *name)
-	for _, g := range sgs.SecurityGroups {
+	for _, g := range sgs {
 		fmt.Printf("  - security group %s (%s)\n", aws.ToString(g.GroupId), aws.ToString(g.GroupName))
 	}
 	fmt.Printf("  - IAM role/profile valkey-pg-%s-proxy, secret valkey-pg/%s/valkey\n", *name, *name)
 	fmt.Printf("  Only resources tagged valkey-pg-replica=%s are deleted.\n", *name)
-	fmt.Printf("  - on the primary: publication %s, the SG rule for the proxy, and (if no other valkey-pg replica remains) event trigger valkey_pg_ddl and schema valkey_pg\n", publicationName(*name))
-	fmt.Printf("  The primary itself, its data, and rds.logical_replication are left as they are.\n\n")
+	switch {
+	case rs.kind != kindUpstream:
+		fmt.Printf("  - on the primary: publication %s, the SG rule for the proxy, and (if no other valkey-pg replica remains) event trigger valkey_pg_ddl and schema valkey_pg\n", publicationName(*name))
+		fmt.Printf("  The primary itself, its data, and rds.logical_replication are left as they are.\n\n")
+	case rs.sourceSG != "":
+		fmt.Printf("  - on the primary: publication %s, the proxy's rule in %s, and (if no other valkey-pg replica remains) event trigger valkey_pg_ddl and schema valkey_pg\n", publicationName(*name), rs.sourceSG)
+		fmt.Printf("  The primary itself, its data, and wal_level are left as they are.\n\n")
+	default:
+		fmt.Printf("  - on the primary: publication %s, and (if no other valkey-pg replica remains) event trigger valkey_pg_ddl and schema valkey_pg\n", publicationName(*name))
+		fmt.Printf("  The primary itself, its data, wal_level and any network rule you added for the proxy are left as they are.\n\n")
+	}
 	if !*yes && !confirm("Delete these?") {
 		return errors.New("aborted")
 	}
 	st := &steps{total: 5, start: time.Now()}
 	var proxySG string
-	for _, g := range sgs.SecurityGroups {
+	for _, g := range sgs {
 		if strings.HasSuffix(aws.ToString(g.GroupName), "-proxy") {
 			proxySG = aws.ToString(g.GroupId)
 		}
@@ -681,23 +854,11 @@ func cmdRemove(args []string) error {
 			fmt.Printf("\n      warning: %v %s\n", err, out)
 		}
 	}
-	src := ""
-	if inst != nil {
-		src = tagVal(inst.Tags, "valkey-pg-source")
-	}
-	for _, g := range sgs.SecurityGroups {
-		if src == "" {
-			src = tagVal(g.Tags, "valkey-pg-source")
-		}
-	}
-	if proxySG != "" && src != "" {
-		if dbo, err := c.rds.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{DBInstanceIdentifier: aws.String(src)}); err == nil {
-			db := dbo.DBInstances[0]
-			port := aws.ToInt32(db.Endpoint.Port)
-			for _, g := range db.VpcSecurityGroups {
-				_, _ = c.ec2.RevokeSecurityGroupIngress(ctx, &ec2.RevokeSecurityGroupIngressInput{GroupId: g.VpcSecurityGroupId,
-					IpPermissions: []ec2t.IpPermission{{IpProtocol: aws.String("tcp"), FromPort: aws.Int32(port), ToPort: aws.Int32(port), UserIdGroupPairs: []ec2t.UserIdGroupPair{{GroupId: aws.String(proxySG)}}}}})
-			}
+	if proxySG != "" && rs.id != "" {
+		groups, port := sourceRuleTargets(ctx, c, rs)
+		for _, g := range groups {
+			_, _ = c.ec2.RevokeSecurityGroupIngress(ctx, &ec2.RevokeSecurityGroupIngressInput{GroupId: aws.String(g),
+				IpPermissions: []ec2t.IpPermission{{IpProtocol: aws.String("tcp"), FromPort: aws.Int32(port), ToPort: aws.Int32(port), UserIdGroupPairs: []ec2t.UserIdGroupPair{{GroupId: aws.String(proxySG)}}}}})
 		}
 	}
 	if inst == nil {
@@ -714,6 +875,9 @@ func cmdRemove(args []string) error {
 		}
 		if b := tagVal(inst.Tags, "valkey-pg-bucket"); b != "" {
 			_, _ = c.s3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b), Key: aws.String("valkey-pg/" + *name + "/valkey-pg")})
+			if rs.kind == kindUpstream {
+				_, _ = c.s3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b), Key: aws.String(caFor(kindUpstream, []byte{}, *name).key)})
+			}
 		}
 	}
 	st.ok(t, "")
@@ -740,12 +904,12 @@ func cmdRemove(args []string) error {
 	st.ok(t, strings.Join(skipped, "; "))
 
 	t = st.begin("Deleting security groups, IAM, secret")
-	for _, g := range sgs.SecurityGroups { // valkey SG references proxy SG: drop rules first
+	for _, g := range sgs { // valkey SG references proxy SG: drop rules first
 		if len(g.IpPermissions) > 0 {
 			_, _ = c.ec2.RevokeSecurityGroupIngress(ctx, &ec2.RevokeSecurityGroupIngressInput{GroupId: g.GroupId, IpPermissions: g.IpPermissions})
 		}
 	}
-	for _, g := range sgs.SecurityGroups {
+	for _, g := range sgs {
 		for i := 0; i < 10; i++ {
 			if _, err := c.ec2.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: g.GroupId}); err == nil {
 				break
@@ -779,6 +943,39 @@ func cmdRemove(args []string) error {
 	return nil
 }
 
+// sourceRuleTargets finds the security groups that hold the proxy's ingress
+// rule and the port it opens, from the source the replica was added to.
+func sourceRuleTargets(ctx context.Context, c *clients, rs replicaSource) ([]string, int32) {
+	var groups []string
+	switch rs.kind {
+	case kindUpstream:
+		if rs.sourceSG == "" {
+			return nil, 0
+		}
+		if _, port, err := splitUpstream(rs.id); err == nil {
+			return []string{rs.sourceSG}, port
+		}
+	case kindAuroraCluster:
+		if co, err := c.rds.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{DBClusterIdentifier: aws.String(rs.id)}); err == nil && len(co.DBClusters) > 0 {
+			for _, g := range co.DBClusters[0].VpcSecurityGroups {
+				groups = append(groups, aws.ToString(g.VpcSecurityGroupId))
+			}
+			return groups, aws.ToInt32(co.DBClusters[0].Port)
+		}
+	default:
+		if dbo, err := c.rds.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{DBInstanceIdentifier: aws.String(rs.id)}); err == nil && len(dbo.DBInstances) > 0 {
+			db := dbo.DBInstances[0]
+			for _, g := range db.VpcSecurityGroups {
+				groups = append(groups, aws.ToString(g.VpcSecurityGroupId))
+			}
+			if db.Endpoint != nil {
+				return groups, aws.ToInt32(db.Endpoint.Port)
+			}
+		}
+	}
+	return nil, 0
+}
+
 // publicationName gives every replica its own publication, so removing one
 // replica never touches another one attached to the same database.
 func publicationName(replica string) string {
@@ -787,8 +984,24 @@ func publicationName(replica string) string {
 
 // ---------- helpers ----------
 
-func dbParam(ctx context.Context, c *clients, group, name string) (string, error) {
-	p := rds.NewDescribeDBParametersPaginator(c.rds, &rds.DescribeDBParametersInput{DBParameterGroupName: aws.String(group)})
+func dbParam(ctx context.Context, api rds.DescribeDBParametersAPIClient, group, name string) (string, error) {
+	p := rds.NewDescribeDBParametersPaginator(api, &rds.DescribeDBParametersInput{DBParameterGroupName: aws.String(group)})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return "", err
+		}
+		for _, prm := range page.Parameters {
+			if aws.ToString(prm.ParameterName) == name {
+				return aws.ToString(prm.ParameterValue), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func clusterParam(ctx context.Context, api rds.DescribeDBClusterParametersAPIClient, group, name string) (string, error) {
+	p := rds.NewDescribeDBClusterParametersPaginator(api, &rds.DescribeDBClusterParametersInput{DBClusterParameterGroupName: aws.String(group)})
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
 		if err != nil {
@@ -833,10 +1046,11 @@ func sgSourcesOn(ctx context.Context, c *clients, sgs []string, port int32) ([]s
 	return res, nil
 }
 
-func createSG(ctx context.Context, c *clients, vpc, name, desc, replica, source string) (string, error) {
+func createSG(ctx context.Context, c *clients, vpc, name, desc, replica, source string, extra ...ec2t.Tag) (string, error) {
+	tags := append([]ec2t.Tag{tag("Name", name), tag("valkey-pg-replica", replica), tag("valkey-pg-source", source), tag("project", "valkey-pg")}, extra...)
 	out, err := c.ec2.CreateSecurityGroup(ctx, &ec2.CreateSecurityGroupInput{
 		GroupName: aws.String(name), Description: aws.String(desc), VpcId: aws.String(vpc),
-		TagSpecifications: []ec2t.TagSpecification{{ResourceType: ec2t.ResourceTypeSecurityGroup, Tags: []ec2t.Tag{tag("Name", name), tag("valkey-pg-replica", replica), tag("valkey-pg-source", source), tag("project", "valkey-pg")}}},
+		TagSpecifications: []ec2t.TagSpecification{{ResourceType: ec2t.ResourceTypeSecurityGroup, Tags: tags}},
 	})
 	if err != nil {
 		return "", err
