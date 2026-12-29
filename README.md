@@ -31,6 +31,58 @@ flowchart LR
 
 A hit is answered from Valkey with the exact bytes Postgres sent and never touches the primary. A miss runs on the primary, returns to the client, and fills Valkey.
 
+## Getting started
+
+valkey-pg goes in front of an RDS for PostgreSQL database you already run. Your app changes only its read connection string.
+
+**Prerequisites**
+
+- RDS for PostgreSQL 14 or later with a custom DB parameter group (only 18.7 is tested, and Aurora is not supported)
+- a Secrets Manager secret, or the RDS-managed master secret, for a role with `rds_replication` and `rds_superuser` (the master user has both)
+- egress from the DB subnets to S3, Secrets Manager, SSM and `truststore.pki.rds.amazonaws.com`, which the proxy host needs at boot
+- AWS credentials with the [operator policy](skills/valkey-pg/reference/operator-iam-policy.json)
+- Go 1.27.5+ and [zig](https://ziglang.org), because there are no release binaries yet
+
+The full list is in [docs/getting-started.md](docs/getting-started.md#prerequisites).
+
+### With your coding agent
+
+Fill in your values and give this prompt to any coding agent that can run shell commands:
+
+```text
+Add ElastiCache for Valkey as a read cache in front of my Amazon RDS for PostgreSQL database, using valkey-pg.
+My RDS instance identifier is <instance-id>, the database is <database>, and the region is <region>.
+Follow https://github.com/meet-bhagdev/valkey-pg/blob/main/AGENT-SETUP.md step by step.
+Ask me before you create anything, and separately before any reboot.
+```
+
+[AGENT-SETUP.md](AGENT-SETUP.md) has the agent confirm the account and whether the database is production, check the fit, show every resource and the monthly cost, and stop for your approval before it creates anything and again before any reboot.
+
+In Claude Code you can skip the prompt and install the [Agent Skill](skills/valkey-pg/SKILL.md) that AGENT-SETUP.md follows, then ask it to add a Valkey replica to your instance.
+
+```
+/plugin marketplace add meet-bhagdev/valkey-pg
+/plugin install valkey-pg@valkey-pg
+```
+
+For other agents, copy `skills/valkey-pg/` into the agent's skills directory.
+
+### By hand with the CLI
+
+Clone and build, then run the rest from the repo root.
+
+```bash
+git clone https://github.com/meet-bhagdev/valkey-pg.git && cd valkey-pg
+make build dist                                       # bin/valkey-pg, and dist/valkey-pg-linux-arm64 for the proxy host
+bin/valkey-pg add --source <rds-instance-id> --db <database>
+bin/valkey-pg status --name <rds-instance-id>-valkey
+```
+
+> [!WARNING]
+> If `rds.logical_replication` is off, `add` reboots the primary to turn it on (1 min 21 s in our run), and only after asking. `--yes` alone never reboots. It also needs `--allow-reboot`.
+
+`add` lists every resource and asks before creating anything. The first run took 12 min 19 s including that reboot, and a run on a primary that already had logical replication on took 10 min 24 s, mostly ElastiCache creation. Point the read connection string at the printed endpoint with `sslmode=require` and the usual password. `bin/valkey-pg remove --name <name>` deletes what `add` created except the artifact bucket, and leaves `rds.logical_replication` on.
+
 ## At a glance
 
 <p align="center">
@@ -139,58 +191,6 @@ It is a poor fit for mostly cheap primary-key lookups, for reads that must refle
 ## Live demo
 
 [valkey-pg-demo.amplify.app](https://valkey-pg-demo.amplify.app) runs both setups all the time and updates every 2 s. The numbers in [At a glance](#at-a-glance) are one snapshot of it. The RDS side is 3 × db.r8g.2xlarge with `hot_standby_feedback` on, and the valkey-pg side is one c8g.2xlarge proxy with ElastiCache for Valkey 9.2 on cache.r8g.xlarge.
-
-## Getting started
-
-valkey-pg goes in front of an RDS for PostgreSQL database you already run. Your app changes only its read connection string.
-
-**Prerequisites**
-
-- RDS for PostgreSQL 14 or later with a custom DB parameter group (only 18.7 is tested, and Aurora is not supported)
-- a Secrets Manager secret, or the RDS-managed master secret, for a role with `rds_replication` and `rds_superuser` (the master user has both)
-- egress from the DB subnets to S3, Secrets Manager, SSM and `truststore.pki.rds.amazonaws.com`, which the proxy host needs at boot
-- AWS credentials with the [operator policy](skills/valkey-pg/reference/operator-iam-policy.json)
-- Go 1.27.5+ and [zig](https://ziglang.org), because there are no release binaries yet
-
-The full list is in [docs/getting-started.md](docs/getting-started.md#prerequisites).
-
-### With your coding agent
-
-Fill in your values and give this prompt to any coding agent that can run shell commands:
-
-```text
-Add ElastiCache for Valkey as a read cache in front of my Amazon RDS for PostgreSQL database, using valkey-pg.
-My RDS instance identifier is <instance-id>, the database is <database>, and the region is <region>.
-Follow https://github.com/meet-bhagdev/valkey-pg/blob/main/AGENT-SETUP.md step by step.
-Ask me before you create anything, and separately before any reboot.
-```
-
-[AGENT-SETUP.md](AGENT-SETUP.md) has the agent confirm the account and whether the database is production, check the fit, show every resource and the monthly cost, and stop for your approval before it creates anything and again before any reboot.
-
-In Claude Code you can skip the prompt and install the [Agent Skill](skills/valkey-pg/SKILL.md) that AGENT-SETUP.md follows, then ask it to add a Valkey replica to your instance.
-
-```
-/plugin marketplace add meet-bhagdev/valkey-pg
-/plugin install valkey-pg@valkey-pg
-```
-
-For other agents, copy `skills/valkey-pg/` into the agent's skills directory.
-
-### By hand with the CLI
-
-Clone and build, then run the rest from the repo root.
-
-```bash
-git clone https://github.com/meet-bhagdev/valkey-pg.git && cd valkey-pg
-make build dist                                       # bin/valkey-pg, and dist/valkey-pg-linux-arm64 for the proxy host
-bin/valkey-pg add --source <rds-instance-id> --db <database>
-bin/valkey-pg status --name <rds-instance-id>-valkey
-```
-
-> [!WARNING]
-> If `rds.logical_replication` is off, `add` reboots the primary to turn it on (1 min 21 s in our run), and only after asking. `--yes` alone never reboots. It also needs `--allow-reboot`.
-
-`add` lists every resource and asks before creating anything. The first run took 12 min 19 s including that reboot, and a run on a primary that already had logical replication on took 10 min 24 s, mostly ElastiCache creation. Point the read connection string at the printed endpoint with `sslmode=require` and the usual password. `bin/valkey-pg remove --name <name>` deletes what `add` created except the artifact bucket, and leaves `rds.logical_replication` on.
 
 ## Documentation
 
