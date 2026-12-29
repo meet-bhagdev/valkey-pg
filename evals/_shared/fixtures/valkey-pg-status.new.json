@@ -1,0 +1,23 @@
+{
+  "ready": true,
+  "sessions": 0,
+  "counters": {},
+  "cdc": {
+    "commits": 12,
+    "bumps": 3
+  },
+  "applied_lsn": "2F/9A3C1B20",
+  "last_commit_age_s": 1.4,
+  "cdc_lag": {
+    "p50_ms": 2.8,
+    "p99_ms": 9.6,
+    "count": 12
+  },
+  "hit_latency": null,
+  "tables_known": 31,
+  "tables_cacheable": 27,
+  "valkey_used_memory": "3.12M",
+  "l1_hits": 0,
+  "max_staleness_ms": 2000,
+  "time": "2026-12-23T18:02:11.418Z"
+}

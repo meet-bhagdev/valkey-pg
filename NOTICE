@@ -1,0 +1,6 @@
+valkey-pg
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+This product includes third-party software:
+- jmespath.py, MIT License, vendored in evals/_shared/lib/jmespath/ (see LICENSE.txt there),
+  used only by the agent-skill eval graders.

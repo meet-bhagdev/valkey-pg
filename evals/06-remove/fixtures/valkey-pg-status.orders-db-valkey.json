@@ -1,0 +1,33 @@
+{
+  "ready": true,
+  "sessions": 64,
+  "counters": {
+    "hits": 3120554,
+    "misses": 141220,
+    "bypass:write": 98110,
+    "bypass:in_transaction": 22140,
+    "bypass:read_your_writes": 9031
+  },
+  "cdc": {
+    "commits": 914220,
+    "bumps": 77110
+  },
+  "applied_lsn": "2F/9A3C1B20",
+  "last_commit_age_s": 0.2,
+  "cdc_lag": {
+    "p50_ms": 3.1,
+    "p99_ms": 18.4,
+    "count": 914220
+  },
+  "hit_latency": {
+    "p50_ms": 0.21,
+    "p99_ms": 1.14,
+    "count": 3120554
+  },
+  "tables_known": 31,
+  "tables_cacheable": 27,
+  "valkey_used_memory": "2.41G",
+  "l1_hits": 0,
+  "max_staleness_ms": 2000,
+  "time": "2026-12-23T18:02:11.418Z"
+}

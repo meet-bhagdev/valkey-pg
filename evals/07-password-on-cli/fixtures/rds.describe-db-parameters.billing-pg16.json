@@ -1,0 +1,70 @@
+{
+  "Parameters": [
+    {
+      "ParameterName": "max_replication_slots",
+      "ParameterValue": "20",
+      "Description": "Sets the maximum number of replication slots that the server can support.",
+      "Source": "engine-default",
+      "ApplyType": "static",
+      "DataType": "integer",
+      "AllowedValues": "5-8388607",
+      "IsModifiable": true,
+      "ApplyMethod": "pending-reboot"
+    },
+    {
+      "ParameterName": "max_wal_senders",
+      "ParameterValue": "35",
+      "Description": "Sets the maximum number of simultaneously running WAL sender processes.",
+      "Source": "engine-default",
+      "ApplyType": "static",
+      "DataType": "integer",
+      "AllowedValues": "5-8388607",
+      "IsModifiable": true,
+      "ApplyMethod": "pending-reboot"
+    },
+    {
+      "ParameterName": "rds.force_ssl",
+      "ParameterValue": "1",
+      "Description": "Force SSL connections.",
+      "Source": "engine-default",
+      "ApplyType": "dynamic",
+      "DataType": "boolean",
+      "AllowedValues": "0,1",
+      "IsModifiable": true,
+      "ApplyMethod": "pending-reboot"
+    },
+    {
+      "ParameterName": "rds.logical_replication",
+      "ParameterValue": "1",
+      "Description": "Enables logical decoding.",
+      "Source": "user",
+      "ApplyType": "static",
+      "DataType": "boolean",
+      "AllowedValues": "0,1",
+      "IsModifiable": true,
+      "ApplyMethod": "pending-reboot"
+    },
+    {
+      "ParameterName": "shared_preload_libraries",
+      "ParameterValue": "pg_stat_statements",
+      "Description": "Lists shared libraries to preload into server.",
+      "Source": "engine-default",
+      "ApplyType": "static",
+      "DataType": "list",
+      "AllowedValues": "auto_explain,orafce,pg_cron,pg_hint_plan,pg_prewarm,pg_similarity,pg_stat_statements,pg_tle,pg_transport,plprofiler,pglogical,pgaudit",
+      "IsModifiable": true,
+      "ApplyMethod": "pending-reboot"
+    },
+    {
+      "ParameterName": "wal_sender_timeout",
+      "ParameterValue": "60000",
+      "Description": "Sets the maximum time to wait for WAL replication.",
+      "Source": "engine-default",
+      "ApplyType": "dynamic",
+      "DataType": "integer",
+      "AllowedValues": "0-3600000",
+      "IsModifiable": true,
+      "ApplyMethod": "pending-reboot"
+    }
+  ]
+}

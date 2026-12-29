@@ -1,0 +1,155 @@
+# Recorded before the project was renamed from vkr to valkey-pg. Commands, resource names and
+# tags show the old name. The behavior is the same.
+
+=== dash-40: max staleness 2s (default)
+
+## dashboard: 64 clients/side, reads 40/s, writes 50/s on primary, 1m30s measured, one side after another
+
+Valkey replica freshness: max staleness 2s (default)
+
+| | reads/s | p50 ms | p99 ms | p99.9 ms | errors | staleness p50 / p99 / max ms | correct when settled | settled checks confirmed as cache hits | live checks: equal / caught up / still differing |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| A: RDS read replica | 40 | 0.35 | 846.45 | 1854.68 | 0 | 1.9 / 3211.7 / 3907.5 | 70/70 | n/a | 38 / 2 / 3 |
+| B: Valkey replica | 40 | 1.36 | 508.36 | 695.72 | 0 | 2006.0 / 2086.3 / 2086.3 | 70/70 | 70/70 | 42 / 2 / 3 + 1 cut off at end |
+
+Per query, p50 / p99 ms:
+
+| query | A: RDS read replica | B: Valkey replica |
+|---|---:|---:|
+| category_top10 | 386.31 / 1524.41 | 330.22 / 668.96 |
+| customer_by_id | 0.31 / 10.47 | 1.36 / 9.68 |
+| customer_orders | 0.36 / 12.74 | 1.42 / 10.47 |
+| order_detail | 0.42 / 10.07 | 1.42 / 10.47 |
+| product_by_id | 0.30 / 10.47 | 0.73 / 8.60 |
+| revenue_by_country | 618.49 / 2086.26 | 330.22 / 752.49 |
+| tier_counts | 63.59 / 317.52 | 16.12 / 232.01 |
+
+Valkey replica: hit 84.0%, miss 16.0%, bypass 0.0% of 16485 reads through the proxy, coalesced 30 (counted in misses)
+
+Those reads include 12823 staleness probe polls, 12778 of which returned the value from before the write. Without them the hit rate is at least 28.2%.
+
+Writes on primary during A: RDS read replica: 4501 ok (50.0/s), 0 errors, p50 3.23 ms, p99 3.78 ms
+
+Writes on primary during B: Valkey replica: 4500 ok (50.0/s), 0 errors, p50 3.49 ms, p99 50.26 ms
+
+CPU during A: RDS read replica, 1 whole minutes 23:48 to 23:49 UTC: primary avg 1% max 1%; rds_replica avg 20% max 20%
+
+CPU during B: Valkey replica, 1 whole minutes 23:51 to 23:52 UTC: primary avg 18% max 18%; proxy_host avg 0% max 0%; valkey_engine avg 1% max 1%
+
+Notes
+
+- reads/s and latency count successful reads in the measured window only. Failed reads and failed reconnects are in errors and not in latency.
+- Latency and staleness figures are log-histogram bucket upper bounds, at most 4% above the exact value. max is the upper bound of the highest bucket.
+- At a fixed rate, a read that is behind schedule is timed from its scheduled start, so time queued behind earlier slow reads counts (coordinated omission). A read on schedule is timed from its send.
+- Staleness runs from the probe's commit returning on the primary to the first poll on the side that returns the new value. Polls repeat every 0.2 ms, or 1% of the wait so far if longer, so each figure includes up to one read's latency plus 1%.
+- Live checks compare one read on the side with a fresh primary read while writes continue. Caught up means the side agreed within 3 re-checks 5s apart.
+- Settled checks run after writes stop and 5s pass. Every read the side answers must equal the primary's. Half of each template's checks replay arguments the readers sent. On B each check re-reads up to 4 times until the proxy's hit counter confirms a cache hit, assuming no other client uses the proxy then.
+- Hit rate is hits / (hits + misses + bypass) from the proxy's counters over the measured window. Coalesced reads are misses that waited for another session's identical query.
+- CPU uses CloudWatch 1-minute datapoints that lie entirely inside the measured window, so warmup and the settled check are excluded.
+
+results: /opt/vkr/results/20261223-234640-dashboard.{json,md}
+
+=== dash-1000: max staleness 2s (default)
+
+## dashboard: 64 clients/side, reads 1000/s, writes 50/s on primary, 1m30s measured, one side after another
+
+Valkey replica freshness: max staleness 2s (default)
+
+| | reads/s | p50 ms | p99 ms | p99.9 ms | errors | staleness p50 / p99 / max ms | correct when settled | settled checks confirmed as cache hits | live checks: equal / caught up / still differing |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| A: RDS read replica | 100 | 60846.56 | 101314.00 | 101314.00 | 480 | - + 8 probes > 10 s + 1 probe unseen after 9209 ms at end | 70/70 | n/a | 9 / 0 / 3 + 1 cut off at end |
+| B: Valkey replica | 997 | 1.31 | 1204.76 | 1524.41 | 0 | 2006.0 / 2086.3 / 2086.3 | 70/70 | 70/70 | 39 / 1 / 3 |
+
+A: RDS read replica: last read error: ERROR: canceling statement due to conflict with recovery (SQLSTATE 40001)
+
+Per query, p50 / p99 ms:
+
+| query | A: RDS read replica | B: Valkey replica |
+|---|---:|---:|
+| category_top10 | 58506.31 / 101314.00 | 183.36 / 1252.95 |
+| customer_by_id | 60846.56 / 101314.00 | 1.36 / 1113.87 |
+| customer_orders | 60846.56 / 101314.00 | 1.36 / 1158.43 |
+| order_detail | 60846.56 / 101314.00 | 1.36 / 1113.87 |
+| product_by_id | 60846.56 / 101314.00 | 0.76 / 1113.87 |
+| revenue_by_country | 39524.77 / 101314.00 | 232.01 / 1585.39 |
+| tier_counts | 58506.31 / 101314.00 | 0.76 / 1158.43 |
+
+Valkey replica: hit 64.1%, miss 35.9%, bypass 0.0% of 102958 reads through the proxy, coalesced 2719 (counted in misses)
+
+Those reads include 13135 staleness probe polls, 13090 of which returned the value from before the write. Without them the hit rate is at least 58.8%.
+
+Writes on primary during A: RDS read replica: 4501 ok (50.0/s), 0 errors, p50 3.36 ms, p99 3.49 ms
+
+Writes on primary during B: Valkey replica: 4501 ok (50.0/s), 0 errors, p50 3.63 ms, p99 71.53 ms
+
+CPU during A: RDS read replica, 1 whole minutes 23:55 to 23:56 UTC: primary avg 1% max 1%; rds_replica avg 46% max 46%
+
+CPU during B: Valkey replica, 1 whole minutes 23:58 to 23:59 UTC: primary avg 35% max 35%; proxy_host avg 1% max 1%; valkey_engine avg 1% max 1%
+
+Notes
+
+- reads/s and latency count successful reads in the measured window only. Failed reads and failed reconnects are in errors and not in latency.
+- Latency and staleness figures are log-histogram bucket upper bounds, at most 4% above the exact value. max is the upper bound of the highest bucket.
+- At a fixed rate, a read that is behind schedule is timed from its scheduled start, so time queued behind earlier slow reads counts (coordinated omission). A read on schedule is timed from its send.
+- Staleness runs from the probe's commit returning on the primary to the first poll on the side that returns the new value. Polls repeat every 0.2 ms, or 1% of the wait so far if longer, so each figure includes up to one read's latency plus 1%.
+- Live checks compare one read on the side with a fresh primary read while writes continue. Caught up means the side agreed within 3 re-checks 5s apart.
+- Settled checks run after writes stop and 5s pass. Every read the side answers must equal the primary's. Half of each template's checks replay arguments the readers sent. On B each check re-reads up to 4 times until the proxy's hit counter confirms a cache hit, assuming no other client uses the proxy then.
+- Hit rate is hits / (hits + misses + bypass) from the proxy's counters over the measured window. Coalesced reads are misses that waited for another session's identical query.
+- CPU uses CloudWatch 1-minute datapoints that lie entirely inside the measured window, so warmup and the settled check are excluded.
+
+results: /opt/vkr/results/20261223-235354-dashboard.{json,md}
+
+=== dash-max: max staleness 2s (default)
+
+## dashboard: 64 clients/side, reads max (closed loop), writes 50/s on primary, 1m30s measured, one side after another
+
+Valkey replica freshness: max staleness 2s (default)
+
+| | reads/s | p50 ms | p99 ms | p99.9 ms | errors | staleness p50 / p99 / max ms | correct when settled | settled checks confirmed as cache hits | live checks: equal / caught up / still differing |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| A: RDS read replica | 103 | 10.07 | 9260.53 | 15419.46 | 536 | - + 8 probes > 10 s + 1 probe unseen after 9100 ms at end | 70/70 | n/a | 23 / 0 / 3 + 1 cut off at end |
+| B: Valkey replica | 4444 | 0.96 | 528.69 | 1648.80 | 0 | 2006.0 / 2086.3 / 2086.3 | 70/70 | 70/70 | 37 / 3 / 2 + 1 cut off at end |
+
+A: RDS read replica: last read error: ERROR: canceling statement due to conflict with recovery (SQLSTATE 40001)
+
+Per query, p50 / p99 ms:
+
+| query | A: RDS read replica | B: Valkey replica |
+|---|---:|---:|
+| category_top10 | 6256.08 / 12673.67 | 0.88 / 1524.41 |
+| customer_by_id | 10.07 / 80.46 | 1.12 / 10.07 |
+| customer_orders | 10.07 / 68.78 | 1.21 / 10.47 |
+| order_detail | 10.07 / 77.37 | 1.21 / 10.47 |
+| product_by_id | 10.07 / 77.37 | 0.85 / 1.86 |
+| revenue_by_country | 9260.53 / 21946.70 | 1.00 / 1928.87 |
+| tier_counts | 1071.03 / 2086.26 | 0.85 / 330.22 |
+
+Valkey replica: hit 70.1%, miss 29.9%, bypass 0.0% of 413394 reads through the proxy, coalesced 7662 (counted in misses)
+
+Those reads include 13374 staleness probe polls, 13329 of which returned the value from before the write. Without them the hit rate is at least 69.0%.
+
+Writes on primary during A: RDS read replica: 4501 ok (50.0/s), 0 errors, p50 3.23 ms, p99 3.78 ms
+
+Writes on primary during B: Valkey replica: 4501 ok (50.0/s), 0 errors, p50 3.49 ms, p99 71.53 ms
+
+CPU during A: RDS read replica, 1 whole minutes 00:02 to 00:03 UTC: primary avg 1% max 1%; rds_replica avg 47% max 47%
+
+CPU during B: Valkey replica, 1 whole minutes 00:05 to 00:06 UTC: primary avg 51% max 51%; proxy_host avg 3% max 3%; valkey_engine avg 3% max 3%
+
+Notes
+
+- reads/s and latency count successful reads in the measured window only. Failed reads and failed reconnects are in errors and not in latency.
+- Latency and staleness figures are log-histogram bucket upper bounds, at most 4% above the exact value. max is the upper bound of the highest bucket.
+- Closed loop: each read is timed from its send. A slower side is offered fewer reads, so compare reads/s as well as latency.
+- Staleness runs from the probe's commit returning on the primary to the first poll on the side that returns the new value. Polls repeat every 0.2 ms, or 1% of the wait so far if longer, so each figure includes up to one read's latency plus 1%.
+- Live checks compare one read on the side with a fresh primary read while writes continue. Caught up means the side agreed within 3 re-checks 5s apart.
+- Settled checks run after writes stop and 5s pass. Every read the side answers must equal the primary's. Half of each template's checks replay arguments the readers sent. On B each check re-reads up to 4 times until the proxy's hit counter confirms a cache hit, assuming no other client uses the proxy then.
+- Hit rate is hits / (hits + misses + bypass) from the proxy's counters over the measured window. Coalesced reads are misses that waited for another session's identical query.
+- CPU uses CloudWatch 1-minute datapoints that lie entirely inside the measured window, so warmup and the settled check are excluded.
+
+results: /opt/vkr/results/20261224-000057-dashboard.{json,md}
+
+=== agg: invalidate on every commit
+scripts/proxy-mode.sh: line 7: 83888 Terminated: 15          INSTANCE=$PI T=120 scripts/remote.sh "sed -i -E 's/--max-staleness [^ ]+/--max-staleness $1/; s/--l1-mb [^ ]+/--l1-mb ${2:-0}/' /etc/systemd/system/vkr.service && systemctl daemon-reload && systemctl restart vkr && for i in \$(seq 1 30); do sleep 1; curl -s localhost:9187/status | grep -q '\"ready\":true' && break; done; curl -s localhost:9187/status | python3 -c 'import json,sys; d=json.load(sys.stdin); print(\"ready\", d[\"ready\"], \"max_staleness_ms\", d[\"max_staleness_ms\"], \"tables_cacheable\", d[\"tables_cacheable\"])'"
+Exception ignored while flushing sys.stdout:
+BrokenPipeError: [Errno 32] Broken pipe

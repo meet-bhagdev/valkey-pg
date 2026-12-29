@@ -1,0 +1,39 @@
+{
+  "ReplicationGroups": [
+    {
+      "ReplicationGroupId": "orders-db-valkey",
+      "Description": "valkey-pg Valkey read replica for orders-db",
+      "Status": "available",
+      "MemberClusters": [
+        "orders-db-valkey-001"
+      ],
+      "NodeGroups": [
+        {
+          "NodeGroupId": "0001",
+          "Status": "available",
+          "PrimaryEndpoint": {
+            "Address": "master.orders-db-valkey.k3x9qe.use1.cache.amazonaws.com",
+            "Port": 6379
+          },
+          "NodeGroupMembers": [
+            {
+              "CacheClusterId": "orders-db-valkey-001",
+              "CacheNodeId": "0001",
+              "PreferredAvailabilityZone": "us-east-1a",
+              "CurrentRole": "primary"
+            }
+          ]
+        }
+      ],
+      "AutomaticFailover": "disabled",
+      "MultiAZ": "disabled",
+      "ClusterEnabled": false,
+      "CacheNodeType": "cache.r8g.xlarge",
+      "AuthTokenEnabled": true,
+      "TransitEncryptionEnabled": true,
+      "AtRestEncryptionEnabled": true,
+      "Engine": "valkey",
+      "ARN": "arn:aws:elasticache:us-east-1:402857163940:replicationgroup:orders-db-valkey"
+    }
+  ]
+}

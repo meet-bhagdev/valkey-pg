@@ -1,0 +1,15 @@
+{
+  "InstanceInformationList": [
+    {
+      "InstanceId": "i-0d4c3b2a19f8e7d6c",
+      "PingStatus": "Online",
+      "AgentVersion": "3.3.1142.0",
+      "PlatformType": "Linux",
+      "PlatformName": "Amazon Linux",
+      "PlatformVersion": "2023",
+      "ComputerName": "ip-10-20-1-77.ec2.internal",
+      "IPAddress": "10.20.1.77",
+      "ResourceType": "EC2Instance"
+    }
+  ]
+}

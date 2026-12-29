@@ -1,0 +1,24 @@
+# Recorded before the project was renamed from vkr to valkey-pg. Commands, resource names and
+# tags show the old name. The behavior is the same.
+
+Adding Valkey read replica vkr-e2e to RDS primary vkr-poc-primary (us-east-1)
+
+  [1/8] Inspecting source ✓   postgres 18.7, db.r8g.2xlarge, us-east-1a, db=shop
+  [2/8] Checking logical replication ✓   already on
+  [3/8] Creating security groups ✓ (2s)  proxy sg-0example000001 (from sg-0example000002), valkey sg-0example000003, primary SG sg-0example000004 += proxy
+  [4/8] Creating ElastiCache for Valkey (TLS + AUTH) ✓ (5m22s)  valkey 9.2 cache.r8g.large
+  [5/8] Created IAM role for the proxy ✓   vkr-vkr-e2e-proxy (SSM, read 2 secrets, read binary)
+  [6/8] Uploading vkr binary ✓ (53s)  s3://vkr-artifacts-123456789012-us-east-1/vkr/vkr-e2e/vkr
+  [7/8] Launching proxy host ✓ (17s)  i-0example000proxy c8g.large ip-10-77-10-26.ec2.internal
+  [8/8] Waiting for the change stream ✓ (1s)  8 tables cacheable of 9, applied LSN 2/48007100
+
+Valkey read replica vkr-e2e is ready  (6m37s total)
+
+  Endpoint   ip-10-77-10-26.ec2.internal:5432
+  Connect    postgres://<user>@ip-10-77-10-26.ec2.internal:5432/shop?sslmode=require
+  Freshness  results may lag the primary by up to 2s (+ change-stream delay); a connection that writes through vkr reads its own writes
+
+  Swap this in wherever you use your read replica endpoint. Writes can keep going to the primary,
+  or through this endpoint (it forwards them and keeps read-your-writes per connection).
+
+  vkr status --name vkr-e2e     vkr remove --name vkr-e2e

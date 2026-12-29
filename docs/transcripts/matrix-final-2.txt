@@ -1,0 +1,187 @@
+# Recorded before the project was renamed from vkr to valkey-pg. Commands, resource names and
+# tags show the old name. The behavior is the same.
+
+=== agg: invalidate on every commit
+
+## pgbench-agg: 64 clients/side, reads max (closed loop), writes 50/s on primary, 1m30s measured, one side after another
+
+Valkey replica freshness: invalidate on every commit
+
+| | reads/s | p50 ms | p99 ms | p99.9 ms | errors | staleness p50 / p99 / max ms | correct when settled | settled checks confirmed as cache hits | live checks: equal / caught up / still differing |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| A: RDS read replica | 693 | 80.46 | 282.27 | 371.45 | 1578 | - + 8 probes > 10 s + 1 probe unseen after 9197 ms at end | 10/10 | n/a | 6 / 1 / 8 + 1 cut off at end |
+| B: Valkey replica | 806 | 74.39 | 271.42 | 357.16 | 0 | 7.6 / 27.9 / 198.3 | 10/10 | 10/10 | 149 / 1 / 1 |
+
+A: RDS read replica: last read error: ERROR: canceling statement due to conflict with recovery (SQLSTATE 40001)
+
+Valkey replica: hit 9.2%, miss 90.8%, bypass 0.0% of 73591 reads through the proxy, coalesced 5956 (counted in misses)
+
+Those reads include 901 staleness probe polls, 543 of which returned the value from before the write. Without them the hit rate is at least 8.0%.
+
+Writes on primary during A: RDS read replica: 4500 ok (50.0/s), 0 errors, p50 1.36 ms, p99 1.59 ms
+
+Writes on primary during B: Valkey replica: 4500 ok (50.0/s), 0 errors, p50 10.07 ms, p99 31.39 ms
+
+CPU during A: RDS read replica: not measured (window < 1 whole minute)
+
+CPU during B: Valkey replica: not measured (window < 1 whole minute)
+
+Notes
+
+- reads/s and latency count successful reads in the measured window only. Failed reads and failed reconnects are in errors and not in latency.
+- Latency and staleness figures are log-histogram bucket upper bounds, at most 4% above the exact value. max is the upper bound of the highest bucket.
+- Closed loop: each read is timed from its send. A slower side is offered fewer reads, so compare reads/s as well as latency.
+- Staleness runs from the probe's commit returning on the primary to the first poll on the side that returns the new value. Polls repeat every 0.2 ms, or 1% of the wait so far if longer, so each figure includes up to one read's latency plus 1%.
+- Live checks compare one read on the side with a fresh primary read while writes continue. Caught up means the side agreed within 3 re-checks 3s apart.
+- Settled checks run after writes stop and 3s pass. Every read the side answers must equal the primary's. Half of each template's checks replay arguments the readers sent. On B each check re-reads up to 4 times until the proxy's hit counter confirms a cache hit, assuming no other client uses the proxy then.
+- Hit rate is hits / (hits + misses + bypass) from the proxy's counters over the measured window. Coalesced reads are misses that waited for another session's identical query.
+- CPU uses CloudWatch 1-minute datapoints that lie entirely inside the measured window, so warmup and the settled check are excluded.
+
+results: /opt/vkr/results/20261224-000807-pgbench-agg.{json,md}
+
+=== agg-1s: max staleness 1s
+
+## pgbench-agg: 64 clients/side, reads max (closed loop), writes 50/s on primary, 1m30s measured, one side after another
+
+Valkey replica freshness: max staleness 1s
+
+| | reads/s | p50 ms | p99 ms | p99.9 ms | errors | staleness p50 / p99 / max ms | correct when settled | settled checks confirmed as cache hits | live checks: equal / caught up / still differing |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| B: Valkey replica | 53751 | 1.03 | 1.47 | 61.15 | 0 | 1029.8 / 1029.8 / 1029.8 | 10/10 | 10/10 | 100 / 2 / 2 + 1 cut off at end |
+
+Valkey replica: hit 99.8%, miss 0.2%, bypass 0.0% of 4858617 reads through the proxy, coalesced 14965 (counted in misses)
+
+Those reads include 20710 staleness probe polls, 20620 of which returned the value from before the write. Without them the hit rate is at least 99.8%.
+
+Writes on primary during B: Valkey replica: 4500 ok (50.0/s), 0 errors, p50 1.36 ms, p99 42.96 ms
+
+CPU during B: Valkey replica: not measured (window < 1 whole minute)
+
+Notes
+
+- reads/s and latency count successful reads in the measured window only. Failed reads and failed reconnects are in errors and not in latency.
+- Latency and staleness figures are log-histogram bucket upper bounds, at most 4% above the exact value. max is the upper bound of the highest bucket.
+- Closed loop: each read is timed from its send. A slower side is offered fewer reads, so compare reads/s as well as latency.
+- Staleness runs from the probe's commit returning on the primary to the first poll on the side that returns the new value. Polls repeat every 0.2 ms, or 1% of the wait so far if longer, so each figure includes up to one read's latency plus 1%.
+- Live checks compare one read on the side with a fresh primary read while writes continue. Caught up means the side agreed within 3 re-checks 4s apart.
+- Settled checks run after writes stop and 4s pass. Every read the side answers must equal the primary's. Half of each template's checks replay arguments the readers sent. On B each check re-reads up to 4 times until the proxy's hit counter confirms a cache hit, assuming no other client uses the proxy then.
+- Hit rate is hits / (hits + misses + bypass) from the proxy's counters over the measured window. Coalesced reads are misses that waited for another session's identical query.
+- CPU uses CloudWatch 1-minute datapoints that lie entirely inside the measured window, so warmup and the settled check are excluded.
+
+results: /opt/vkr/results/20261224-001209-pgbench-agg.{json,md}
+
+=== zipf-1s-l1: max staleness 1s + 512 MB in-proxy tier
+
+## pgbench-zipf: 64 clients/side, reads max (closed loop), writes 50/s on primary, 1m30s measured, one side after another
+
+Valkey replica freshness: max staleness 1s + 512 MB in-proxy tier
+
+| | reads/s | p50 ms | p99 ms | p99.9 ms | errors | staleness p50 / p99 / max ms | correct when settled | settled checks confirmed as cache hits | live checks: equal / caught up / still differing |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| B: Valkey replica | 92639 | 0.36 | 1.86 | 2.18 | 0 | 1029.8 / 1029.8 / 1029.8 | 10/10 | 10/10 | 75 / 5 / 1 + 1 cut off at end |
+
+Valkey replica: hit 70.7%, miss 29.3%, bypass 0.0% of 8367870 reads through the proxy, coalesced 2874 (counted in misses). The in-process tier served 5916258 of the hits
+
+Those reads include 29925 staleness probe polls, 29835 of which returned the value from before the write. Without them the hit rate is at least 70.6%.
+
+Writes on primary during B: Valkey replica: 4500 ok (50.0/s), 0 errors, p50 1.53 ms, p99 1.79 ms
+
+CPU during B: Valkey replica, 1 whole minutes 00:15 to 00:16 UTC: primary avg 17% max 17%; proxy_host avg 43% max 43%; valkey_engine avg 27% max 27%
+
+Notes
+
+- reads/s and latency count successful reads in the measured window only. Failed reads and failed reconnects are in errors and not in latency.
+- Latency and staleness figures are log-histogram bucket upper bounds, at most 4% above the exact value. max is the upper bound of the highest bucket.
+- Closed loop: each read is timed from its send. A slower side is offered fewer reads, so compare reads/s as well as latency.
+- Staleness runs from the probe's commit returning on the primary to the first poll on the side that returns the new value. Polls repeat every 0.2 ms, or 1% of the wait so far if longer, so each figure includes up to one read's latency plus 1%.
+- Live checks compare one read on the side with a fresh primary read while writes continue. Caught up means the side agreed within 3 re-checks 4s apart.
+- Settled checks run after writes stop and 4s pass. Every read the side answers must equal the primary's. Half of each template's checks replay arguments the readers sent. On B each check re-reads up to 4 times until the proxy's hit counter confirms a cache hit, assuming no other client uses the proxy then.
+- Hit rate is hits / (hits + misses + bypass) from the proxy's counters over the measured window. Coalesced reads are misses that waited for another session's identical query.
+- CPU uses CloudWatch 1-minute datapoints that lie entirely inside the measured window, so warmup and the settled check are excluded.
+
+results: /opt/vkr/results/20261224-001420-pgbench-zipf.{json,md}
+
+=== uniform: invalidate on every commit
+
+## pgbench-select: 64 clients/side, reads max (closed loop), writes 0/s on primary, 1m30s measured, one side after another
+
+Valkey replica freshness: invalidate on every commit
+
+| | reads/s | p50 ms | p99 ms | p99.9 ms | errors | staleness p50 / p99 / max ms | correct when settled | settled checks confirmed as cache hits | live checks: equal / caught up / still differing |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| A: RDS read replica | 174499 | 0.36 | 0.70 | 1.03 | 0 | 1.3 / 2.4 / 30.2 | 10/10 | n/a | 179 / 0 / 0 |
+| B: Valkey replica | 45294 | 1.53 | 2.02 | 2.18 | 0 | 2.7 / 3.4 / 34.0 | 10/10 | 10/10 | 179 / 0 / 0 |
+
+Valkey replica: hit 24.4%, miss 75.6%, bypass 0.0% (special_date_param=2) of 4077371 reads through the proxy, coalesced 7 (counted in misses)
+
+Those reads include 576 staleness probe polls, 217 of which returned the value from before the write. Without them the hit rate is at least 24.4%.
+
+Writes on primary during A: RDS read replica: 0 ok (0.0/s), 0 errors, p50 - ms, p99 - ms
+
+Writes on primary during B: Valkey replica: 0 ok (0.0/s), 0 errors, p50 - ms, p99 - ms
+
+CPU during A: RDS read replica: not measured (window < 1 whole minute)
+
+CPU during B: Valkey replica: not measured (window < 1 whole minute)
+
+Notes
+
+- reads/s and latency count successful reads in the measured window only. Failed reads and failed reconnects are in errors and not in latency.
+- Latency and staleness figures are log-histogram bucket upper bounds, at most 4% above the exact value. max is the upper bound of the highest bucket.
+- Closed loop: each read is timed from its send. A slower side is offered fewer reads, so compare reads/s as well as latency.
+- Staleness runs from the probe's commit returning on the primary to the first poll on the side that returns the new value. Polls repeat every 0.2 ms, or 1% of the wait so far if longer, so each figure includes up to one read's latency plus 1%.
+- Live checks compare one read on the side with a fresh primary read while writes continue. Caught up means the side agreed within 3 re-checks 3s apart.
+- Settled checks run after writes stop and 3s pass. Every read the side answers must equal the primary's. Half of each template's checks replay arguments the readers sent. On B each check re-reads up to 4 times until the proxy's hit counter confirms a cache hit, assuming no other client uses the proxy then.
+- Hit rate is hits / (hits + misses + bypass) from the proxy's counters over the measured window. Coalesced reads are misses that waited for another session's identical query.
+- CPU uses CloudWatch 1-minute datapoints that lie entirely inside the measured window, so warmup and the settled check are excluded.
+
+results: /opt/vkr/results/20261224-001754-pgbench-select.{json,md}
+
+=== shop-300: max staleness 1s
+
+## shop: 64 clients/side, reads 300/s, writes 50/s on primary, 1m30s measured, one side after another
+
+Valkey replica freshness: max staleness 1s
+
+| | reads/s | p50 ms | p99 ms | p99.9 ms | errors | staleness p50 / p99 / max ms | correct when settled | settled checks confirmed as cache hits | live checks: equal / caught up / still differing |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| A: RDS read replica | 300 | 0.28 | 1029.84 | 3088.18 | 0 | 1.6 / 5561.6 / 5784.1 + 1 probes > 10 s | 70/70 | n/a | 91 / 5 / 1 |
+| B: Valkey replica | 300 | 1.31 | 401.76 | 1029.84 | 0 | 1029.8 / 1029.8 / 1029.8 | 70/70 | 70/70 | 139 / 3 / 0 |
+
+Per query, p50 / p99 ms:
+
+| query | A: RDS read replica | B: Valkey replica |
+|---|---:|---:|
+| category_top10 | 434.55 / 2086.26 | 343.43 / 990.23 |
+| customer_by_id | 0.27 / 846.45 | 1.31 / 169.53 |
+| customer_orders | 0.30 / 846.45 | 1.36 / 223.08 |
+| order_detail | 0.30 / 915.52 | 1.31 / 223.08 |
+| product_by_id | 0.27 / 782.59 | 0.70 / 163.01 |
+| revenue_by_country | 1029.84 / 3907.53 | 723.55 / 1648.80 |
+| tier_counts | 74.39 / 846.45 | 0.92 / 343.43 |
+
+Valkey replica: hit 65.9%, miss 34.1%, bypass 0.0% of 46639 reads through the proxy, coalesced 45 (counted in misses)
+
+Those reads include 19485 staleness probe polls, 19395 of which returned the value from before the write. Without them the hit rate is at least 41.4%.
+
+Writes on primary during A: RDS read replica: 4500 ok (50.0/s), 0 errors, p50 3.36 ms, p99 3.78 ms
+
+Writes on primary during B: Valkey replica: 4501 ok (50.0/s), 0 errors, p50 3.49 ms, p99 63.59 ms
+
+CPU during A: RDS read replica, 1 whole minutes 00:23 to 00:24 UTC: primary avg 1% max 1%; rds_replica avg 46% max 46%
+
+CPU during B: Valkey replica: not measured (window < 1 whole minute)
+
+Notes
+
+- reads/s and latency count successful reads in the measured window only. Failed reads and failed reconnects are in errors and not in latency.
+- Latency and staleness figures are log-histogram bucket upper bounds, at most 4% above the exact value. max is the upper bound of the highest bucket.
+- At a fixed rate, a read that is behind schedule is timed from its scheduled start, so time queued behind earlier slow reads counts (coordinated omission). A read on schedule is timed from its send.
+- Staleness runs from the probe's commit returning on the primary to the first poll on the side that returns the new value. Polls repeat every 0.2 ms, or 1% of the wait so far if longer, so each figure includes up to one read's latency plus 1%.
+- Live checks compare one read on the side with a fresh primary read while writes continue. Caught up means the side agreed within 3 re-checks 4s apart.
+- Settled checks run after writes stop and 4s pass. Every read the side answers must equal the primary's. Half of each template's checks replay arguments the readers sent. On B each check re-reads up to 4 times until the proxy's hit counter confirms a cache hit, assuming no other client uses the proxy then.
+- Hit rate is hits / (hits + misses + bypass) from the proxy's counters over the measured window. Coalesced reads are misses that waited for another session's identical query.
+- CPU uses CloudWatch 1-minute datapoints that lie entirely inside the measured window, so warmup and the settled check are excluded.
+
+results: /opt/vkr/results/20261224-002224-shop.{json,md}
+

@@ -1,0 +1,87 @@
+{
+  "Reservations": [
+    {
+      "ReservationId": "r-0c9d8e7f6a5b4c3d2",
+      "OwnerId": "402857163940",
+      "Instances": [
+        {
+          "InstanceId": "i-0d4c3b2a19f8e7d6c",
+          "ImageId": "ami-0a7c3e9f1b2d4c6e8",
+          "InstanceType": "c8g.2xlarge",
+          "State": {
+            "Code": 16,
+            "Name": "running"
+          },
+          "PrivateDnsName": "ip-10-20-1-77.ec2.internal",
+          "PrivateIpAddress": "10.20.1.77",
+          "PublicDnsName": "",
+          "SubnetId": "subnet-0a11aa11aa11aa111",
+          "VpcId": "vpc-0c1d2e3f4a5b6c7d8",
+          "Placement": {
+            "AvailabilityZone": "us-east-1a",
+            "Tenancy": "default"
+          },
+          "Architecture": "arm64",
+          "IamInstanceProfile": {
+            "Arn": "arn:aws:iam::402857163940:instance-profile/valkey-pg-orders-db-valkey-proxy",
+            "Id": "AIPAV4KQ2ZJ7X3NP5RD6Q"
+          },
+          "SecurityGroups": [
+            {
+              "GroupId": "sg-0e1f2a3b4c5d6e7f8",
+              "GroupName": "valkey-pg-orders-db-valkey-proxy"
+            }
+          ],
+          "MetadataOptions": {
+            "HttpTokens": "required",
+            "HttpEndpoint": "enabled"
+          },
+          "NetworkInterfaces": [
+            {
+              "NetworkInterfaceId": "eni-0b1c2d3e4f5a6b7c8",
+              "PrivateIpAddress": "10.20.1.77",
+              "SubnetId": "subnet-0a11aa11aa11aa111",
+              "Groups": [
+                {
+                  "GroupId": "sg-0e1f2a3b4c5d6e7f8",
+                  "GroupName": "valkey-pg-orders-db-valkey-proxy"
+                }
+              ]
+            }
+          ],
+          "LaunchTime": "2026-12-02T17:41:09+00:00",
+          "Tags": [
+            {
+              "Key": "Name",
+              "Value": "valkey-pg-orders-db-valkey"
+            },
+            {
+              "Key": "valkey-pg-replica",
+              "Value": "orders-db-valkey"
+            },
+            {
+              "Key": "valkey-pg-source",
+              "Value": "orders-db"
+            },
+            {
+              "Key": "project",
+              "Value": "valkey-pg"
+            },
+            {
+              "Key": "valkey-pg-db",
+              "Value": "orders"
+            },
+            {
+              "Key": "valkey-pg-db-secret",
+              "Value": "arn:aws:secretsmanager:us-east-1:402857163940:secret:rds!db-3f2a9c1e-7b4d-4e8a-9c61-2d5f0b8a7e43-AbCdEf"
+            },
+            {
+              "Key": "valkey-pg-bucket",
+              "Value": "valkey-pg-artifacts-402857163940-us-east-1"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

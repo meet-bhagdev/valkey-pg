@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>valkey-pg: RDS read replica vs Valkey replica</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --series-1: #257de0; --series-2: #f47230;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --series-1: #338ced; --series-2: #e76624;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --series-1: #338ced; --series-2: #e76624;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { background: var(--page); color: var(--text-primary); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; min-height: 100vh; padding: 24px 28px 40px; }
+h1 { font-size: 20px; margin: 0 0 4px; font-weight: 600; }
+.sub { color: var(--text-secondary); margin: 0 0 20px; }
+.controls { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; color: var(--text-secondary); }
+.controls select, .controls button { font: inherit; color: var(--text-primary); background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; }
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.tile .label { color: var(--text-secondary); font-size: 12px; margin-bottom: 6px; }
+.tile .row { display: flex; align-items: baseline; gap: 8px; margin-top: 2px; }
+.tile .key { width: 14px; height: 2px; border-radius: 1px; flex: none; transform: translateY(-4px); }
+.tile .v { font-size: 22px; font-weight: 600; }
+.tile .n { color: var(--text-secondary); font-size: 12px; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px 10px; position: relative; }
+.card h2 { font-size: 14px; font-weight: 600; margin: 0; }
+.card .hint { color: var(--text-secondary); font-size: 12px; margin: 2px 0 8px; }
+.legend { display: flex; gap: 16px; color: var(--text-secondary); font-size: 12px; margin-bottom: 4px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { display: inline-block; width: 14px; height: 2px; border-radius: 1px; }
+svg { display: block; width: 100%; height: 220px; overflow: visible; }
+svg text { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+svg .end { fill: var(--text-primary); font-size: 12px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.12); display: none; white-space: nowrap; z-index: 2; }
+.tip .t { color: var(--text-secondary); margin-bottom: 4px; }
+.tip .r { display: flex; gap: 8px; align-items: center; }
+.tip .r b { min-width: 64px; text-align: right; }
+.tip .r i { width: 12px; height: 2px; border-radius: 1px; }
+.tip .r span { color: var(--text-secondary); }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; margin-top: 12px; }
+th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--grid); }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--text-secondary); font-weight: 500; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1>RDS read replica vs Valkey replica</h1>
+  <p class="sub" id="sub">Same read mix against both setups, same write stream on the primary.</p>
+  <div class="controls">
+    <label>Window <select id="win"><option value="60">1 min</option><option value="300" selected>5 min</option><option value="900">15 min</option></select></label>
+    <button id="tableBtn" type="button">Show table</button>
+  </div>
+  <div class="tiles" id="tiles"></div>
+  <div class="grid">
+    <div class="card"><h2>Reads per second</h2><p class="hint">higher is better</p><div class="legend" data-legend></div><svg id="c-qps"></svg><div class="tip"></div></div>
+    <div class="card"><h2>p99 read latency</h2><p class="hint">ms, log scale, trailing 5 s, lower is better</p><div class="legend" data-legend></div><svg id="c-p99"></svg><div class="tip"></div></div>
+    <div class="card"><h2>Staleness p99</h2><p class="hint">ms from a commit on the primary until a read sees it, log scale, trailing 10 s; 10,000 = probe timed out</p><div class="legend" data-legend></div><svg id="c-stale"></svg><div class="tip"></div></div>
+    <div class="card"><h2>Valkey replica hit rate</h2><p class="hint">% of reads answered from Valkey (rest go to the primary)</p><svg id="c-hit"></svg><div class="tip"></div></div>
+  </div>
+  <div id="tableWrap" hidden></div>
+</div>
+<script>
+"use strict";
+const css = n => getComputedStyle(document.querySelector('.viz-root')).getPropertyValue(n).trim();
+const colors = () => [css('--series-1'), css('--series-2')];
+let data = { names: [], points: [] };
+const fmt = (v, unit) => v == null || isNaN(v) ? '–' : unit === 'ms' ? (v < 1 ? v.toFixed(2) : v < 10 ? v.toFixed(1) : Math.round(v).toLocaleString()) + ' ms'
+  : unit === '%' ? v.toFixed(1) + '%' : Math.round(v).toLocaleString();
+const shortName = n => n.replace(/^[AB]: /, '');
+
+function el(tag, attrs, parent) {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+function niceTicks(lo, hi, n) {
+  const span = hi - lo || 1, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 5, 10].map(m => m * mag).find(s => span / s <= n) || mag * 10;
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(v); return out;
+}
+
+// series: [{name, color, values: [number|null]}]; ts: [ms]
+function lineChart(svg, ts, series, opt) {
+  svg.textContent = '';
+  const W = svg.clientWidth, H = svg.clientHeight, m = { l: 52, r: 96, t: 8, b: 22 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const all = series.flatMap(s => s.values).filter(v => v != null && v > 0);
+  if (!ts.length || !all.length) { el('text', { x: m.l, y: H / 2 }, svg).textContent = 'waiting for data…'; return; }
+  const x0 = ts[0], x1 = ts[ts.length - 1] || x0 + 1;
+  const X = t => m.l + (x1 === x0 ? iw : (t - x0) / (x1 - x0) * iw);
+  let Y, ticks;
+  if (opt.log) {
+    const lo = Math.max(0.01, Math.min(...all)), hi = Math.max(...all);
+    const a = Math.floor(Math.log10(lo)), b = Math.ceil(Math.log10(hi * 1.05)) || a + 1;
+    Y = v => m.t + ih - (Math.log10(Math.max(v, Math.pow(10, a))) - a) / ((b === a ? 1 : b - a)) * ih;
+    ticks = []; for (let e = a; e <= b; e++) ticks.push(Math.pow(10, e));
+  } else {
+    const hi = opt.max != null ? opt.max : Math.max(...all) * 1.1;
+    Y = v => m.t + ih - v / hi * ih;
+    ticks = niceTicks(0, hi, 4);
+  }
+  for (const v of ticks) {
+    el('line', { x1: m.l, x2: m.l + iw, y1: Y(v), y2: Y(v), stroke: css('--grid'), 'stroke-width': 1 }, svg);
+    el('text', { x: m.l - 8, y: Y(v) + 4, 'text-anchor': 'end' }, svg).textContent = opt.log ? (v >= 1 ? v.toLocaleString() : v) : (opt.unit === '%' ? v + '%' : v >= 1000 ? (v / 1000) + 'k' : v);
+  }
+  el('line', { x1: m.l, x2: m.l + iw, y1: m.t + ih, y2: m.t + ih, stroke: css('--axis'), 'stroke-width': 1 }, svg);
+  const tticks = niceTicks(0, (x1 - x0) / 1000, 5);
+  for (const s of tticks) {
+    const t = x0 + s * 1000;
+    el('text', { x: X(t), y: H - 4, 'text-anchor': 'middle' }, svg).textContent = new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+  const ends = [];
+  series.forEach(s => {
+    let d = '', pen = false;
+    s.values.forEach((v, i) => {
+      if (v == null || (opt.log && v <= 0)) { pen = false; return; }
+      d += (pen ? 'L' : 'M') + X(ts[i]).toFixed(1) + ',' + Y(v).toFixed(1); pen = true;
+    });
+    el('path', { d, fill: 'none', stroke: s.color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, svg);
+    const li = s.values.map((v, i) => v != null ? i : -1).filter(i => i >= 0).pop();
+    if (li != null) ends.push({ y: Y(s.values[li]), label: (series.length > 1 ? s.short + ' ' : '') + fmt(s.values[li], opt.unit) });
+  });
+  ends.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 14) ends[i].y = ends[i - 1].y + 14;
+  ends.forEach(e => { el('text', { x: m.l + iw + 8, y: e.y + 4, class: 'end' }, svg).textContent = e.label; });
+  // crosshair + tooltip
+  const hair = el('line', { y1: m.t, y2: m.t + ih, stroke: css('--axis'), 'stroke-width': 1, visibility: 'hidden' }, svg);
+  const hit = el('rect', { x: m.l, y: 0, width: iw, height: H, fill: 'transparent' }, svg);
+  const tip = svg.parentElement.querySelector('.tip');
+  hit.addEventListener('pointermove', ev => {
+    const r = svg.getBoundingClientRect(), px = ev.clientX - r.left;
+    let i = 0, best = Infinity; ts.forEach((t, j) => { const dd = Math.abs(X(t) - px); if (dd < best) { best = dd; i = j; } });
+    hair.setAttribute('x1', X(ts[i])); hair.setAttribute('x2', X(ts[i])); hair.setAttribute('visibility', 'visible');
+    tip.textContent = '';
+    const head = document.createElement('div'); head.className = 't'; head.textContent = new Date(ts[i]).toLocaleTimeString(); tip.appendChild(head);
+    series.forEach(s => {
+      const row = document.createElement('div'); row.className = 'r';
+      const k = document.createElement('i'); k.style.background = s.color;
+      const b = document.createElement('b'); b.textContent = fmt(s.values[i], opt.unit);
+      const n = document.createElement('span'); n.textContent = s.name;
+      row.append(k, b, n); tip.appendChild(row);
+    });
+    tip.style.display = 'block';
+    const card = svg.parentElement.getBoundingClientRect();
+    let left = ev.clientX - card.left + 14; if (left + tip.offsetWidth > card.width) left = ev.clientX - card.left - tip.offsetWidth - 14;
+    tip.style.left = left + 'px'; tip.style.top = (ev.clientY - card.top - 10) + 'px';
+  });
+  hit.addEventListener('pointerleave', () => { hair.setAttribute('visibility', 'hidden'); tip.style.display = 'none'; });
+}
+
+function tiles(last, names, cs) {
+  const box = document.getElementById('tiles'); box.textContent = '';
+  const mk = (label, rows) => {
+    const t = document.createElement('div'); t.className = 'tile';
+    const l = document.createElement('div'); l.className = 'label'; l.textContent = label; t.appendChild(l);
+    rows.forEach(([color, v, n]) => {
+      const r = document.createElement('div'); r.className = 'row';
+      if (color) { const k = document.createElement('i'); k.className = 'key'; k.style.background = color; r.appendChild(k); }
+      const vv = document.createElement('span'); vv.className = 'v'; vv.textContent = v;
+      const nn = document.createElement('span'); nn.className = 'n'; nn.textContent = n;
+      r.append(vv, nn); t.appendChild(r);
+    });
+    box.appendChild(t);
+  };
+  const avg = (k, i) => { const w = data.points.slice(-10).map(p => p.sides[i] ? p.sides[i][k] : null).filter(v => v != null); return w.length ? w.reduce((a, b) => a + b, 0) / w.length : null; };
+  mk('Reads per second (10 s avg)', names.map((n, i) => [cs[i], fmt(avg('qps', i)), shortName(n)]));
+  mk('p99 read latency (10 s avg)', names.map((n, i) => [cs[i], fmt(avg('p99_ms', i), 'ms'), shortName(n)]));
+  const staleTxt = s => !s ? '–' : s.stale_timeouts > 0 ? '≥ 10 s' : s.stale_p99_ms ? fmt(s.stale_p99_ms, 'ms') : '–';
+  mk('Staleness p99', names.map((n, i) => [cs[i], staleTxt(last.sides[i]), shortName(n)]));
+  mk('Valkey replica', [[null, fmt(last.hit_rate, '%'), 'hit rate'], [null, fmt(last.writes_ps), 'writes/s on primary']]);
+}
+
+function table(ts) {
+  const wrap = document.getElementById('tableWrap'); wrap.textContent = '';
+  const t = document.createElement('table'), head = document.createElement('tr');
+  const cols = ['time'].concat(...data.names.map(n => [shortName(n) + ' reads/s', shortName(n) + ' p99 ms', shortName(n) + ' stale p99 ms']), ['hit rate %', 'writes/s']);
+  cols.forEach(c => { const th = document.createElement('th'); th.textContent = c; head.appendChild(th); }); t.appendChild(head);
+  data.points.slice(-60).reverse().forEach(p => {
+    const tr = document.createElement('tr');
+    const cells = [new Date(p.t).toLocaleTimeString()].concat(...p.sides.map(s => [fmt(s.qps), fmt(s.p99_ms, 'ms'), fmt(s.stale_p99_ms, 'ms')]), [fmt(p.hit_rate, '%'), fmt(p.writes_ps)]);
+    cells.forEach(c => { const td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }); t.appendChild(tr);
+  });
+  wrap.appendChild(t);
+}
+
+function render() {
+  const win = +document.getElementById('win').value;
+  const pts = data.points.slice(-win), ts = pts.map(p => p.t), cs = colors();
+  document.querySelectorAll('[data-legend]').forEach(lg => {
+    lg.textContent = '';
+    data.names.forEach((n, i) => { const s = document.createElement('span'), k = document.createElement('i'); k.style.background = cs[i]; s.append(k, document.createTextNode(n)); lg.appendChild(s); });
+  });
+  const ser = k => data.names.map((n, i) => ({ name: n, short: n.startsWith('A') ? 'A' : 'B', color: cs[i], values: pts.map(p => p.sides[i] ? p.sides[i][k] : null) }));
+  lineChart(document.getElementById('c-qps'), ts, ser('qps'), {});
+  lineChart(document.getElementById('c-p99'), ts, ser('p99_ms'), { log: true, unit: 'ms' });
+  lineChart(document.getElementById('c-stale'), ts, ser('stale_p99_ms').map(s => ({ ...s, values: s.values.map(v => v || null) })), { log: true, unit: 'ms' });
+  const bi = data.names.findIndex(n => n.startsWith('B'));
+  lineChart(document.getElementById('c-hit'), ts, [{ name: 'hit rate', color: bi >= 0 ? cs[bi] : cs[1], values: pts.map(p => p.hit_rate ?? null) }], { max: 100, unit: '%' });
+  if (pts.length) tiles(pts[pts.length - 1], data.names, cs);
+  if (!document.getElementById('tableWrap').hidden) table(ts);
+  document.getElementById('sub').textContent = 'Workload ' + data.workload + '. Same read mix against both setups, same write stream on the primary.';
+}
+
+async function tick() {
+  try { const r = await fetch('/api/series'); data = await r.json(); render(); } catch (e) { }
+}
+document.getElementById('win').addEventListener('change', render);
+document.getElementById('tableBtn').addEventListener('click', e => {
+  const w = document.getElementById('tableWrap'); w.hidden = !w.hidden; e.target.textContent = w.hidden ? 'Show table' : 'Hide table'; render();
+});
+window.addEventListener('resize', render);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
+tick(); setInterval(tick, 1000);
+</script>
+</body>
+</html>

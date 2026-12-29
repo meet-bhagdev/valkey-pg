@@ -1,0 +1,5 @@
+# downloaded drivers (pip venv, npm, jars, gems, go/cargo caches)
+.deps/
+# matrix output
+out/
+__pycache__/

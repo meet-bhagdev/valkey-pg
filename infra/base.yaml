@@ -1,0 +1,282 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  valkey-pg PoC base environment. A new VPC with private subnets only, an RDS PostgreSQL
+  primary with one read replica (setup A), and a bench host reached through SSM.
+  The Valkey replica (setup B) is added later by `valkey-pg add`. All resources are new
+  and tagged project=valkey-pg.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: valkey-pg-demo
+    AllowedPattern: '^[a-z][a-z0-9-]{1,40}$'
+    Description: prefix for the RDS instance identifiers and the bench host name
+  DbInstanceClass:
+    Type: String
+    Default: db.r8g.2xlarge
+  DbEngineVersion:
+    Type: String
+    Default: '18.7'
+  DbAllocatedStorageGiB:
+    Type: Number
+    Default: 400          # gp3 at 400 GiB or more gets a 12k IOPS baseline on RDS
+  BenchInstanceType:
+    Type: String
+    Default: c8g.4xlarge
+  LogicalReplication:
+    Type: String
+    Default: '0'          # starts off, the way most customer DBs are; `valkey-pg add` turns it on
+    AllowedValues: ['0', '1']
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+
+Resources:
+  # ---------------- Network: private subnets, NAT for egress only ----------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.77.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: valkey-pg}]
+
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+
+  NatSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: valkey-pg-nat}]
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: valkey-pg-private-a}]
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: valkey-pg-private-b}]
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: IgwAttach
+    Properties: {Domain: vpc}
+  NatGw:
+    Type: AWS::EC2::NatGateway
+    Properties: {AllocationId: !GetAtt NatEip.AllocationId, SubnetId: !Ref NatSubnet}
+
+  NatRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  NatDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref NatRouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  NatSubnetAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref NatSubnet, RouteTableId: !Ref NatRouteTable}
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties: {RouteTableId: !Ref PrivateRouteTable, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref NatGw}
+  PrivateAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable}
+  PrivateAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable}
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRouteTable]
+
+  # ---------------- Security groups: no internet ingress anywhere ----------------
+  BenchSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: valkey-pg bench/operator host. No ingress; reached through SSM.
+      VpcId: !Ref Vpc
+      SecurityGroupEgress: [{IpProtocol: '-1', CidrIp: 0.0.0.0/0}]
+  DbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: valkey-pg RDS primary and replica. Postgres only from named SGs.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref BenchSg, Description: bench host}
+
+  # ---------------- Artifacts bucket (valkey-pg binary, results) ----------------
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+  ArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactsBucket
+      PolicyDocument:
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt ArtifactsBucket.Arn, !Sub '${ArtifactsBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+  # ---------------- RDS PostgreSQL: primary + read replica (setup A) ----------------
+  DbParams:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Family: postgres18
+      Description: valkey-pg PoC primary/replica parameters
+      Parameters:
+        rds.logical_replication: !Ref LogicalReplication
+        shared_preload_libraries: pg_stat_statements
+        pg_stat_statements.track: all
+        track_io_timing: '1'
+  DbSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: valkey-pg PoC private subnets
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: valkey-pg PoC RDS master credentials (generated, never in templates or logs)
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"pgadmin"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: '"@/\'' `'
+
+  Primary:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete          # throwaway PoC data, re-generated by `valkey-pg bench load`
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${NamePrefix}-primary'
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: !Ref DbAllocatedStorageGiB
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: shop
+      MasterUsername: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:username}}'
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+      DBParameterGroupName: !Ref DbParams
+      DBSubnetGroupName: !Ref DbSubnets
+      VPCSecurityGroups: [!Ref DbSg]
+      AvailabilityZone: !Select [0, !GetAZs '']
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 1      # read replicas require backups on the source
+      EnablePerformanceInsights: true
+      AutoMinorVersionUpgrade: false
+
+  DbSecretAttach:
+    Type: AWS::SecretsManager::SecretTargetAttachment
+    Properties: {SecretId: !Ref DbSecret, TargetId: !Ref Primary, TargetType: AWS::RDS::DBInstance}
+
+  Replica:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${NamePrefix}-replica'
+      SourceDBInstanceIdentifier: !Ref Primary
+      DBInstanceClass: !Ref DbInstanceClass
+      DBParameterGroupName: !Ref DbParams
+      VPCSecurityGroups: [!Ref DbSg]
+      AvailabilityZone: !Select [0, !GetAZs '']
+      PubliclyAccessible: false
+      EnablePerformanceInsights: true
+      AutoMinorVersionUpgrade: false
+
+  # ---------------- Bench / operator host ----------------
+  BenchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+      Policies:
+        - PolicyName: valkey-pg-bench
+          PolicyDocument:
+            Statement:
+              - Effect: Allow   # read only, and only the bench binary: it can't replace a proxy binary
+                Action: s3:GetObject
+                Resource: !Sub '${ArtifactsBucket.Arn}/bench/*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DbSecret
+              - Effect: Allow   # read-only metrics/describes for the dashboard
+                Action: [cloudwatch:GetMetricData, rds:DescribeDBInstances, elasticache:DescribeReplicationGroups, elasticache:DescribeCacheClusters, ec2:DescribeInstances]
+                Resource: '*'
+  BenchProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref BenchRole]}
+
+  Bench:
+    Type: AWS::EC2::Instance
+    DependsOn: PrivateDefaultRoute
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref BenchInstanceType
+      SubnetId: !Ref PrivateSubnetA
+      SecurityGroupIds: [!Ref BenchSg]
+      IamInstanceProfile: !Ref BenchProfile
+      MetadataOptions: {HttpTokens: required}
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 50, VolumeType: gp3, Encrypted: true}
+      Tags: [{Key: Name, Value: !Sub '${NamePrefix}-bench'}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y postgresql17 postgresql17-contrib jq || dnf install -y postgresql16 postgresql16-contrib jq
+          mkdir -p /opt/valkey-pg && curl -fsSL -o /opt/valkey-pg/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+
+Outputs:
+  VpcId: {Value: !Ref Vpc}
+  PrivateSubnetA: {Value: !Ref PrivateSubnetA}
+  PrivateSubnetB: {Value: !Ref PrivateSubnetB}
+  BenchSg: {Value: !Ref BenchSg}
+  DbSg: {Value: !Ref DbSg}
+  DbParamGroup: {Value: !Ref DbParams}
+  PrimaryId: {Value: !Ref Primary}
+  PrimaryEndpoint: {Value: !GetAtt Primary.Endpoint.Address}
+  ReplicaEndpoint: {Value: !GetAtt Replica.Endpoint.Address}
+  DbSecretArn: {Value: !Ref DbSecret}
+  ArtifactsBucket: {Value: !Ref ArtifactsBucket}
+  BenchInstanceId: {Value: !Ref Bench}

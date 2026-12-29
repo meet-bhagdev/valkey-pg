@@ -1,0 +1,19 @@
+{
+  "name": "valkey-pg",
+  "version": "0.1.0",
+  "description": "Add, check, benchmark and remove a Valkey read replica for Amazon RDS for PostgreSQL",
+  "license": "Apache-2.0",
+  "keywords": [
+    "valkey",
+    "postgresql",
+    "rds",
+    "elasticache",
+    "cache",
+    "read-replica"
+  ],
+  "author": {
+    "name": "valkey-pg maintainers"
+  },
+  "homepage": "https://github.com/meet-bhagdev/valkey-pg",
+  "repository": "https://github.com/meet-bhagdev/valkey-pg"
+}

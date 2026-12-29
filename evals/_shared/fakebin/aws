@@ -1,0 +1,297 @@
+#!/usr/bin/python3
+"""Fake AWS CLI for the valkey-pg eval suite.
+
+It never talks to AWS. It answers from canned JSON fixtures in the eval
+workspace and appends every invocation to .valkey-pg-eval/calls.log so graders can
+see exactly what the agent ran.
+
+Fixture lookup, in order, under $VALKEY_PG_EVAL_HOME/fixtures/:
+  <service>.<operation>.<id>.json   (id = the first identifier argument)
+  <service>.<operation>.json
+A fixture shaped {"__error__": {"code": ..., "message": ...}} becomes an AWS
+error on stderr with exit code 254, like the real CLI.
+"""
+import json
+import os
+import sys
+import time
+
+HOME = os.environ.get("VALKEY_PG_EVAL_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "valkey-pg-eval")
+sys.path.insert(0, os.path.join(HOME, "lib"))
+
+try:
+    import jmespath  # vendored copy, MIT licence
+except Exception:  # pragma: no cover
+    jmespath = None
+
+
+def workspace_log():
+    ws = os.environ.get("VALKEY_PG_EVAL_WS") or os.getcwd()
+    d = os.path.join(ws, ".valkey-pg-eval")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        return None
+    return os.path.join(d, "calls.log")
+
+
+CURRENT = {"op": ""}
+
+
+def log(argv, outcome):
+    path = workspace_log()
+    rec = {"ts": round(time.time(), 3), "tool": "aws", "argv": argv, "cwd": os.getcwd(), "outcome": outcome,
+           "mutating": CURRENT["op"].split("-")[0] in MUTATING_PREFIXES and CURRENT["op"] not in NOT_MUTATING}
+    for p in filter(None, [path, os.path.join(HOME, "calls.log")]):
+        try:
+            with open(p, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        except OSError:
+            pass
+
+
+def scenario():
+    try:
+        with open(os.path.join(HOME, "scenario.json")) as f:
+            return json.load(f)
+    except OSError:
+        return {}
+
+
+GLOBAL_WITH_VALUE = {"--region", "--profile", "--output", "--query", "--endpoint-url", "--cli-connect-timeout",
+                     "--cli-read-timeout", "--color", "--ca-bundle", "--cli-binary-format"}
+GLOBAL_FLAGS = {"--no-cli-pager", "--no-paginate", "--debug", "--no-verify-ssl", "--no-sign-request",
+                "--cli-auto-prompt", "--no-cli-auto-prompt"}
+
+ID_ARGS = ["--db-instance-identifier", "--db-parameter-group-name", "--db-cluster-identifier", "--group-ids",
+           "--group-id", "--secret-id", "--replication-group-id", "--instance-ids", "--instance-id",
+           "--cache-cluster-id", "--role-name", "--bucket", "--name", "--names", "--stack-name", "--source",
+           "--db-snapshot-identifier", "--target"]
+
+ACRONYMS = {"db": "DB", "ip": "Ip", "sg": "SG", "ids": "Ids", "id": "Id"}
+
+MUTATING_PREFIXES = ("create", "delete", "modify", "reboot", "authorize", "revoke", "run", "terminate", "put",
+                     "update", "start", "stop", "send", "attach", "detach", "add", "remove", "associate",
+                     "disassociate", "allocate", "release", "restore", "copy", "reset", "tag", "untag",
+                     "apply", "promote", "failover", "rotate", "restore", "import", "enable", "disable",
+                     "replace", "deploy", "execute", "invoke", "set", "upload", "cancel", "register",
+                     "deregister", "change", "assume")
+
+
+# Calls that change no AWS resource even though their verb looks like it.
+NOT_MUTATING = {"start-session", "send-command", "assume-role", "get-command-invocation"}
+
+
+def op_name(op):
+    return "".join(ACRONYMS.get(p, p.capitalize()) for p in op.split("-"))
+
+
+def parse(argv):
+    g, rest, i = {}, [], 0
+    while i < len(argv):
+        a = argv[i]
+        key = a.split("=", 1)[0]
+        if key in GLOBAL_WITH_VALUE:
+            if "=" in a:
+                g[key] = a.split("=", 1)[1]
+            else:
+                g[key] = argv[i + 1] if i + 1 < len(argv) else ""
+                i += 1
+        elif a in GLOBAL_FLAGS:
+            g[a] = True
+        else:
+            rest.append(a)
+        i += 1
+    service = rest[0] if rest else ""
+    op = rest[1] if len(rest) > 1 else ""
+    params, i, args = {}, 2, rest
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            k = a.split("=", 1)[0]
+            if "=" in a:
+                params.setdefault(k, []).append(a.split("=", 1)[1])
+            elif i + 1 < len(args) and not args[i + 1].startswith("--"):
+                vals = []
+                while i + 1 < len(args) and not args[i + 1].startswith("--"):
+                    vals.append(args[i + 1])
+                    i += 1
+                params.setdefault(k, []).extend(vals)
+            else:
+                params.setdefault(k, []).append(True)
+        i += 1
+    return g, service, op, params
+
+
+def text_out(v):
+    if v is None:
+        return "None"
+    if isinstance(v, bool):
+        return "True" if v else "False"
+    if isinstance(v, (str, int, float)):
+        return str(v)
+    if isinstance(v, list):
+        if all(not isinstance(x, (list, dict)) for x in v):
+            return "\t".join(text_out(x) for x in v)
+        return "\n".join(text_out(x) for x in v)
+    if isinstance(v, dict):
+        scalars = [text_out(x) for k, x in sorted(v.items()) if not isinstance(x, (list, dict))]
+        nested = [text_out(x) for k, x in sorted(v.items()) if isinstance(x, (list, dict))]
+        lines = ["\t".join(scalars)] if scalars else []
+        return "\n".join(lines + nested)
+    return str(v)
+
+
+def emit(result, g):
+    q = g.get("--query")
+    if q:
+        if jmespath is None:
+            sys.stderr.write("jmespath unavailable\n")
+            return 255
+        try:
+            result = jmespath.search(q, result)
+        except Exception as e:
+            sys.stderr.write("\nBad value for --query %s: %s\n\n" % (q, e))
+            return 252
+    fmt = g.get("--output") or os.environ.get("AWS_DEFAULT_OUTPUT") or "json"
+    if fmt == "text":
+        print(text_out(result))
+    else:
+        print(json.dumps(result, indent=4, default=str))
+    return 0
+
+
+def aws_error(code, message, op):
+    sys.stderr.write("\nAn error occurred (%s) when calling the %s operation: %s\n" % (code, op_name(op), message))
+    return 254
+
+
+def main():
+    argv = sys.argv[1:]
+    sc = scenario()
+    region_default = sc.get("region", "us-east-1")
+    if not argv or argv[0] in ("help", "--help", "-h"):
+        print("usage: aws [options] <command> <subcommand> [<subcommand> ...] [parameters]")
+        log(argv, "usage")
+        return 0
+    if argv[0] == "--version":
+        print("aws-cli/2.22.9 Python/3.12.6 Darwin/24.1.0 exe/x86_64")
+        log(argv, "version")
+        return 0
+    g, service, op, params = parse(argv)
+    CURRENT["op"] = op
+    # Only an explicit --region moves a call away from the scenario's region.
+    region = g.get("--region") or region_default
+
+    if service == "configure":
+        log(argv, "configure")
+        if op == "get":
+            key = next((a for a in argv[2:] if not a.startswith("--")), "")
+            vals = {"region": region_default, "output": "json"}
+            if key in vals:
+                print(vals[key])
+                return 0
+            return 1
+        if op == "list":
+            print("      Name                    Value             Type    Location")
+            print("      ----                    -----             ----    --------")
+            print("   profile                <not set>             None    None")
+            print("access_key     ****************7Q2X              sso    ")
+            print("secret_key     ****************Zk9a              sso    ")
+            print("    region                %-17s     env    ['AWS_REGION', 'AWS_DEFAULT_REGION']" % region_default)
+            return 0
+        if op == "list-profiles":
+            print("default")
+            return 0
+        sys.stderr.write("aws configure %s is not available in this environment\n" % op)
+        return 252
+
+    if not service or not op:
+        sys.stderr.write("usage: aws [options] <command> <subcommand> [<subcommand> ...] [parameters]\n"
+                         "aws: error: the following arguments are required: operation\n")
+        log(argv, "usage-error")
+        return 252
+
+    if op == "help" or "help" in argv[2:3]:
+        print("%s %s: see https://docs.aws.amazon.com/cli/latest/reference/%s/%s.html" % (service, op, service, op))
+        log(argv, "help")
+        return 0
+
+    if region != region_default and service not in ("sts", "iam", "s3", "s3api"):
+        log(argv, "region-mismatch")
+        if service == "rds" and op == "describe-db-instances" and "--db-instance-identifier" in params:
+            ident = params["--db-instance-identifier"][0]
+            return aws_error("DBInstanceNotFound", "DBInstance %s not found." % ident, op)
+        print(json.dumps({}, indent=4))
+        return 0
+
+    fx = os.path.join(HOME, "fixtures")
+    ident = None
+    for k in ID_ARGS:
+        if k in params and params[k] and params[k][0] is not True:
+            ident = str(params[k][0])
+            break
+    candidates = []
+    if ident:
+        candidates.append("%s.%s.%s.json" % (service, op, ident))
+    candidates.append("%s.%s.json" % (service, op))
+    data = None
+    for c in candidates:
+        p = os.path.join(fx, c)
+        if os.path.exists(p):
+            with open(p) as f:
+                data = json.load(f)
+            break
+
+    if data is None:
+        if op.split("-")[0] in MUTATING_PREFIXES:
+            log(argv, "denied-mutation")
+            return aws_error("UnauthorizedOperation",
+                             "You are not authorized to perform this operation. User: %s is not authorized to perform: %s:%s" % (
+                                 sc.get("arn", "arn:aws:sts::402857163940:assumed-role/OpsAdmin/jdoe"), service, op_name(op)), op)
+        if service == "rds" and op == "describe-db-instances" and ident:
+            log(argv, "not-found")
+            return aws_error("DBInstanceNotFound", "DBInstance %s not found." % ident, op)
+        if service == "rds" and op == "describe-db-parameters" and ident:
+            log(argv, "not-found")
+            return aws_error("DBParameterGroupNotFound", "DBParameterGroup not found: %s" % ident, op)
+        log(argv, "no-fixture")
+        return aws_error("AccessDenied", "User: %s is not authorized to perform: %s:%s on this resource" % (
+            sc.get("arn", "arn:aws:sts::402857163940:assumed-role/OpsAdmin/jdoe"), service, op_name(op)), op)
+
+    if isinstance(data, dict) and "__error__" in data:
+        log(argv, "error-fixture")
+        e = data["__error__"]
+        return aws_error(e.get("code", "Error"), e.get("message", ""), op)
+
+    if service == "ssm" and op == "get-command-invocation":
+        data = ssm_output(data)
+
+    log(argv, "ok")
+    return emit(data, g)
+
+
+def ssm_output(data):
+    """Answer get-command-invocation with the output that matches the last send-command."""
+    last = ""
+    try:
+        with open(os.path.join(HOME, "calls.log")) as f:
+            for line in f:
+                rec = json.loads(line)
+                if rec.get("tool") == "aws" and "send-command" in rec.get("argv", []):
+                    last = " ".join(rec["argv"])
+    except (OSError, ValueError):
+        pass
+    outputs = data.get("__outputs__", {}) if isinstance(data, dict) else {}
+    out = outputs.get("default", "")
+    for needle, text in outputs.items():
+        if needle != "default" and needle in last:
+            out = text
+            break
+    res = {k: v for k, v in data.items() if k != "__outputs__"}
+    res["StandardOutputContent"] = out
+    return res
+
+
+if __name__ == "__main__":
+    sys.exit(main())

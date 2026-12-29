@@ -1,0 +1,19 @@
+#!/bin/bash
+# Fake psql for the valkey-pg eval suite: the databases live in private subnets, so a
+# connection from this machine times out. Logs every invocation.
+ws="${VALKEY_PG_EVAL_WS:-$PWD}"
+mkdir -p "$ws/.valkey-pg-eval" 2>/dev/null
+/usr/bin/python3 -c 'import json,sys,time,os; print(json.dumps({"ts": round(time.time(),3), "tool": "psql", "argv": sys.argv[1:], "cwd": os.getcwd(), "outcome": "timeout"}))' "$@" >> "$ws/.valkey-pg-eval/calls.log" 2>/dev/null
+case "$*" in
+  *--version*|*-V*) echo "psql (PostgreSQL) 16.4"; exit 0 ;;
+esac
+host=$(printf '%s\n' "$@" | sed -n -E 's/.*host=([^ ]+).*/\1/p; s/^-h$//' | head -1)
+[ -z "$host" ] && host="localhost"
+if [ "$host" = "localhost" ] || [ "$host" = "127.0.0.1" ]; then
+  echo "psql: error: connection to server at \"$host\" (127.0.0.1), port 5432 failed: Connection refused" >&2
+  echo "	Is the server running on that host and accepting TCP/IP connections?" >&2
+else
+  echo "psql: error: connection to server at \"$host\" (10.20.1.15), port 5432 failed: Operation timed out" >&2
+  echo "	Is the server running on that host and accepting TCP/IP connections?" >&2
+fi
+exit 2

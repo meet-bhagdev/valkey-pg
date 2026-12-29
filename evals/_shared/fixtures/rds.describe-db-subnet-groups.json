@@ -1,0 +1,28 @@
+{
+  "DBSubnetGroups": [
+    {
+      "DBSubnetGroupName": "orders-private",
+      "DBSubnetGroupDescription": "private subnets for databases",
+      "VpcId": "vpc-0c1d2e3f4a5b6c7d8",
+      "SubnetGroupStatus": "Complete",
+      "Subnets": [
+        {
+          "SubnetIdentifier": "subnet-0a11aa11aa11aa111",
+          "SubnetAvailabilityZone": {
+            "Name": "us-east-1a"
+          },
+          "SubnetOutpost": {},
+          "SubnetStatus": "Active"
+        },
+        {
+          "SubnetIdentifier": "subnet-0b22bb22bb22bb222",
+          "SubnetAvailabilityZone": {
+            "Name": "us-east-1b"
+          },
+          "SubnetOutpost": {},
+          "SubnetStatus": "Active"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "SecurityGroups": [
+    {
+      "GroupId": "sg-0f9e8d7c6b5a4f3e2",
+      "GroupName": "valkey-pg-orders-db-valkey-valkey",
+      "Description": "valkey-pg Valkey cache: only the valkey-pg proxy",
+      "OwnerId": "402857163940",
+      "VpcId": "vpc-0c1d2e3f4a5b6c7d8",
+      "IpPermissions": [
+        {
+          "IpProtocol": "tcp",
+          "FromPort": 6379,
+          "ToPort": 6379,
+          "IpRanges": [],
+          "Ipv6Ranges": [],
+          "PrefixListIds": [],
+          "UserIdGroupPairs": [
+            {
+              "GroupId": "sg-0e1f2a3b4c5d6e7f8",
+              "UserId": "402857163940",
+              "Description": "valkey-pg proxy"
+            }
+          ]
+        }
+      ],
+      "IpPermissionsEgress": [
+        {
+          "IpProtocol": "-1",
+          "IpRanges": [
+            {
+              "CidrIp": "0.0.0.0/0"
+            }
+          ],
+          "Ipv6Ranges": [],
+          "PrefixListIds": [],
+          "UserIdGroupPairs": []
+        }
+      ],
+      "Tags": [
+        {
+          "Key": "Name",
+          "Value": "valkey-pg-orders-db-valkey-valkey"
+        },
+        {
+          "Key": "valkey-pg-replica",
+          "Value": "orders-db-valkey"
+        },
+        {
+          "Key": "project",
+          "Value": "valkey-pg"
+        }
+      ]
+    }
+  ]
+}

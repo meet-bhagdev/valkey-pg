@@ -1,0 +1,102 @@
+{
+  "DBInstances": [
+    {
+      "DBInstanceIdentifier": "inventory-db",
+      "DBInstanceClass": "db.r6g.xlarge",
+      "Engine": "postgres",
+      "DBInstanceStatus": "available",
+      "MasterUsername": "inventory_admin",
+      "DBName": "inventory",
+      "Endpoint": {
+        "Address": "inventory-db.cx1abc2defgh.us-east-1.rds.amazonaws.com",
+        "Port": 5432,
+        "HostedZoneId": "Z2R2ITUGPM61AM"
+      },
+      "AllocatedStorage": 500,
+      "InstanceCreateTime": "2025-03-14T18:22:41.512000+00:00",
+      "PreferredBackupWindow": "07:00-07:30",
+      "BackupRetentionPeriod": 7,
+      "VpcSecurityGroups": [
+        {
+          "VpcSecurityGroupId": "sg-0a1b2c3d4e5f60718",
+          "Status": "active"
+        }
+      ],
+      "DBParameterGroups": [
+        {
+          "DBParameterGroupName": "default.postgres16",
+          "ParameterApplyStatus": "in-sync"
+        }
+      ],
+      "AvailabilityZone": "us-east-1a",
+      "DBSubnetGroup": {
+        "DBSubnetGroupName": "orders-private",
+        "DBSubnetGroupDescription": "private subnets for databases",
+        "VpcId": "vpc-0c1d2e3f4a5b6c7d8",
+        "SubnetGroupStatus": "Complete",
+        "Subnets": [
+          {
+            "SubnetIdentifier": "subnet-0a11aa11aa11aa111",
+            "SubnetAvailabilityZone": {
+              "Name": "us-east-1a"
+            },
+            "SubnetOutpost": {},
+            "SubnetStatus": "Active"
+          },
+          {
+            "SubnetIdentifier": "subnet-0b22bb22bb22bb222",
+            "SubnetAvailabilityZone": {
+              "Name": "us-east-1b"
+            },
+            "SubnetOutpost": {},
+            "SubnetStatus": "Active"
+          }
+        ]
+      },
+      "PreferredMaintenanceWindow": "sun:08:00-sun:08:30",
+      "PendingModifiedValues": {},
+      "MultiAZ": false,
+      "EngineVersion": "16.4",
+      "AutoMinorVersionUpgrade": true,
+      "ReadReplicaDBInstanceIdentifiers": [],
+      "LicenseModel": "postgresql-license",
+      "OptionGroupMemberships": [
+        {
+          "OptionGroupName": "default:postgres-16",
+          "Status": "in-sync"
+        }
+      ],
+      "PubliclyAccessible": false,
+      "StorageType": "gp3",
+      "Iops": 12000,
+      "StorageThroughput": 500,
+      "DbInstancePort": 0,
+      "StorageEncrypted": true,
+      "KmsKeyId": "arn:aws:kms:us-east-1:402857163940:key/6c2d1e0f-8a7b-4c3d-9e5f-1a2b3c4d5e6f",
+      "DbiResourceId": "db-INVENTORYDBKKKKKKKKKKKKKKK",
+      "CACertificateIdentifier": "rds-ca-rsa2048-g1",
+      "DBInstanceArn": "arn:aws:rds:us-east-1:402857163940:db:inventory-db",
+      "IAMDatabaseAuthenticationEnabled": false,
+      "PerformanceInsightsEnabled": true,
+      "DeletionProtection": true,
+      "TagList": [
+        {
+          "Key": "team",
+          "Value": "warehouse"
+        }
+      ],
+      "CopyTagsToSnapshot": true,
+      "CertificateDetails": {
+        "CAIdentifier": "rds-ca-rsa2048-g1",
+        "ValidTill": "2026-03-14T18:21:00+00:00"
+      },
+      "DedicatedLogVolume": false,
+      "IsStorageConfigUpgradeAvailable": false,
+      "EngineLifecycleSupport": "open-source-rds-extended-support",
+      "MasterUserSecret": {
+        "SecretArn": "arn:aws:secretsmanager:us-east-1:402857163940:secret:rds!db-1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f-ZxCvBn",
+        "SecretStatus": "active"
+      }
+    }
+  ]
+}

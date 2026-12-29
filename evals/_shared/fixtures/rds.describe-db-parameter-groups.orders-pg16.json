@@ -1,0 +1,10 @@
+{
+  "DBParameterGroups": [
+    {
+      "DBParameterGroupName": "orders-pg16",
+      "DBParameterGroupFamily": "postgres16",
+      "Description": "orders database settings",
+      "DBParameterGroupArn": "arn:aws:rds:us-east-1:402857163940:pg:orders-pg16"
+    }
+  ]
+}

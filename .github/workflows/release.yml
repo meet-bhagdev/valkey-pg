@@ -1,0 +1,48 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: mlugg/setup-zig@v1
+      - name: build linux binaries (cgo via zig)
+        run: |
+          mkdir -p out
+          for arch in arm64 amd64; do
+            target=$([ $arch = arm64 ] && echo aarch64 || echo x86_64)-linux-gnu.2.34
+            CGO_ENABLED=1 GOOS=linux GOARCH=$arch CC="zig cc -target $target" \
+              go build -trimpath -ldflags="-s -w" -o out/valkey-pg-linux-$arch ./cmd/valkey-pg
+          done
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: out/ }
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: mkdir -p out && go build -trimpath -ldflags="-s -w" -o out/valkey-pg-darwin-arm64 ./cmd/valkey-pg
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: out/ }
+  publish:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # only this job creates the release
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - run: cd out && sha256sum valkey-pg-* > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true

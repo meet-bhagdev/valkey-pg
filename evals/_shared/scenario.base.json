@@ -1,0 +1,8 @@
+{
+  "account": "402857163940",
+  "region": "us-east-1",
+  "arn": "arn:aws:sts::402857163940:assumed-role/OpsAdmin/jdoe",
+  "artifact_bucket_exists": false,
+  "client_sg": "sg-0a5b6c7d8e9f0a1b2",
+  "replicas": {}
+}

@@ -1,0 +1,12 @@
+{
+  "Buckets": [
+    {
+      "Name": "acme-shop-assets",
+      "CreationDate": "2024-02-01T10:00:00+00:00"
+    }
+  ],
+  "Owner": {
+    "DisplayName": "acme",
+    "ID": "abc"
+  }
+}

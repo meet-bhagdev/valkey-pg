@@ -1,0 +1,10 @@
+{
+  "Command": {
+    "CommandId": "7c1e9b2a-4d3f-4e8a-9b6c-2f1d0e9c8b7a",
+    "DocumentName": "AWS-RunShellScript",
+    "InstanceIds": [
+      "i-0d4c3b2a19f8e7d6c"
+    ],
+    "Status": "Pending"
+  }
+}

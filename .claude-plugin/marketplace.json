@@ -1,0 +1,12 @@
+{
+  "name": "valkey-pg",
+  "description": "valkey-pg: a Valkey read replica for Amazon RDS for PostgreSQL",
+  "owner": { "name": "valkey-pg maintainers" },
+  "plugins": [
+    {
+      "name": "valkey-pg",
+      "source": "./",
+      "description": "Add, check, benchmark and remove a Valkey read replica for Amazon RDS for PostgreSQL"
+    }
+  ]
+}

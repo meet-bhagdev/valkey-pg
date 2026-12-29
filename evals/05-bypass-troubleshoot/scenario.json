@@ -1,0 +1,20 @@
+{
+  "replicas": {
+    "orders-db-valkey": {
+      "source": "orders-db",
+      "host": "ip-10-20-1-77.ec2.internal",
+      "instance_id": "i-0d4c3b2a19f8e7d6c",
+      "security_groups": [
+        {
+          "id": "sg-0e1f2a3b4c5d6e7f8",
+          "name": "valkey-pg-orders-db-valkey-proxy"
+        },
+        {
+          "id": "sg-0f9e8d7c6b5a4f3e2",
+          "name": "valkey-pg-orders-db-valkey-valkey"
+        }
+      ]
+    }
+  },
+  "artifact_bucket_exists": true
+}

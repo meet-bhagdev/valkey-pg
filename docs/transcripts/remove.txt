@@ -1,0 +1,18 @@
+# Recorded before the project was renamed from vkr to valkey-pg. Commands, resource names and
+# tags show the old name. The behavior is the same.
+
+This deletes Valkey replica vkr-e2e:
+  - EC2 proxy i-0example000proxy
+  - ElastiCache replication group vkr-e2e and subnet group vkr-vkr-e2e
+  - security group sg-0example000001 (vkr-vkr-e2e-proxy)
+  - security group sg-0example000002 (vkr-vkr-e2e-valkey)
+  - IAM role/profile vkr-vkr-e2e-proxy, secret vkr/vkr-e2e/valkey
+  Only resources tagged vkr-replica=vkr-e2e are deleted.
+  - on the primary: publication vkr_vkr_e2e, the SG rule for the proxy, and (if no other vkr replica remains) event trigger vkr_ddl and schema vkr
+  The primary itself, its data, and rds.logical_replication are left as they are.
+
+  [1/5] Cleaning up the primary ✓ (2s)
+  [2/5] Terminating proxy host ✓ (41s)
+  [3/5] Deleting Valkey ✓ (4m46s)
+  [4/5] Deleting security groups, IAM, secret ✓ (3s)
+  [5/5] Done ✓   removed in 5m32s
