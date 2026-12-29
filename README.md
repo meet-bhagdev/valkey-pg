@@ -4,34 +4,53 @@ A Postgres wire-protocol proxy that answers repeated SELECTs from Valkey and inv
 
 [![ci](https://github.com/meet-bhagdev/valkey-pg/actions/workflows/ci.yml/badge.svg)](https://github.com/meet-bhagdev/valkey-pg/actions/workflows/ci.yml)
 
-valkey-pg sits between your application and an Amazon RDS for PostgreSQL primary. Reads are read-through. On a miss, valkey-pg runs the query on the primary, returns the result, and stores it in Valkey on Amazon ElastiCache, so the same query is answered from Valkey next time. Writes are never cached. They go to the primary, directly or forwarded unchanged by valkey-pg, and the primary's logical replication stream then invalidates the cached results of every table a commit touched. A cached result can be up to 2 s older than the primary by default, plus the change-stream delay.
+valkey-pg sits between your application and a PostgreSQL primary, on Amazon RDS for PostgreSQL, Aurora PostgreSQL, or a server you run yourself. Reads are read-through. On a miss, valkey-pg runs the query on the primary, returns the result, and stores it in Valkey on Amazon ElastiCache, so the same query is answered from Valkey next time. Writes are never cached. They go to the primary, directly or forwarded unchanged by valkey-pg, and the primary's logical replication stream then invalidates the cached results of every table a commit touched. A cached result can be up to 2 s older than the primary by default, plus the change-stream delay.
 
 > [!IMPORTANT]
-> valkey-pg is a proof of concept. It is not a supported product, an AWS service, or part of the Valkey project. It has no high availability (one proxy host, one cache node), it is tested only on RDS for PostgreSQL 18.7, and it rejects Aurora. The image is published to GHCR only when a version tag is pushed. Try it on a non-production copy first.
+> valkey-pg is a proof of concept. It is not a supported product, an AWS service, or part of the Valkey project. It has no high availability (one proxy host, one cache node), it is tested on Amazon RDS for PostgreSQL 18.7 and Aurora PostgreSQL 18.7, and its integration suite runs against self-managed PostgreSQL 18. The first image release is still pending, so for now the CLI is built from source. Try it on a non-production copy first.
 
 ## Architecture
 
+### Amazon RDS for PostgreSQL and PostgreSQL on EC2
+
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/img/architecture-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/img/architecture-light.svg">
-    <img src="docs/img/architecture-light.svg" width="830" alt="Two panels. Today: the application sends reads to three read replicas, each of which applies every write streamed from the PostgreSQL primary, and sends writes to the primary. With valkey-pg: reads go to the valkey-pg proxy, repeated reads are answered from Valkey, misses run on the primary, the primary's change stream invalidates the cached results of changed tables, and writes still go straight to the primary.">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/architecture-rds-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/img/architecture-rds-light.svg">
+    <img src="docs/img/architecture-rds-light.svg" width="830" alt="RDS for PostgreSQL or PostgreSQL on EC2. Today: writes go to the primary and reads to three read replicas, each a full copy that replays every write. With valkey-pg: reads go to the proxy, repeated reads come from Valkey, misses run on the primary, the change stream invalidates changed tables, and writes still go to the primary.">
   </picture>
 </p>
 
-Writes go to the primary as before, directly or forwarded unchanged by valkey-pg, and are never cached. valkey-pg and Valkey run in private subnets that can reach the primary, and if the change stream or Valkey is unavailable, reads go to the primary. The picture is the same for any PostgreSQL with logical replication on.
+### Aurora PostgreSQL
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/architecture-aurora-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/img/architecture-aurora-light.svg">
+    <img src="docs/img/architecture-aurora-light.svg" width="830" alt="Aurora PostgreSQL. Today: writes go to the writer and reads to three Aurora replicas, which share one storage volume across three Availability Zones and apply the writer's redo stream to their cached pages. With valkey-pg: reads go to the proxy, repeated reads come from Valkey, misses run on the writer, the change stream invalidates changed tables, writes still go to the writer, and the writer keeps using the shared storage volume.">
+  </picture>
+</p>
+
+Writes go to the primary as before, directly or forwarded unchanged by valkey-pg, and are never cached. valkey-pg and Valkey run in private subnets that can reach the primary, and if the change stream or Valkey is unavailable, reads go to the primary. The valkey-pg side is the same for any PostgreSQL with logical replication on. On Aurora the change stream follows the writer through the cluster endpoint, and after a failover it reconnects to the new writer with an empty cache.
 
 ## Getting started
 
-valkey-pg goes in front of an RDS for PostgreSQL database you already run. Your app changes only its read connection string.
+valkey-pg goes in front of a PostgreSQL database you already run. Your app changes only its read connection string.
+
+| PostgreSQL | Tested | `valkey-pg add` |
+|---|---|---|
+| Amazon RDS for PostgreSQL 18.7 | integration suite, live demo, `add` and `remove` | `--source <db-instance-id>` |
+| Aurora PostgreSQL 18.7 | integration suite (34 of 34), writer failover under load, `add` and `remove` ([notes](docs/compat/aurora.md)) | `--source <db-cluster-id>` |
+| Self-managed PostgreSQL 18 | integration suite. A run on EC2 with PostgreSQL 14 and 18 is in progress | `--upstream <host:port>` |
+| Any other PostgreSQL 14 or later with `wal_level=logical` | not tested | `--upstream <host:port>` |
 
 **Prerequisites**
 
-- RDS for PostgreSQL 14 or later with a custom DB parameter group (only 18.7 is tested, and Aurora is not supported)
-- a Secrets Manager secret, or the RDS-managed master secret, for a role with `rds_replication` and `rds_superuser` (the master user has both)
+- PostgreSQL 14 or later with logical replication. On RDS that takes a custom DB parameter group, on Aurora a custom DB cluster parameter group, and anywhere else `wal_level=logical`
+- a Secrets Manager secret, or the RDS-managed master secret (`rds!db-...` or `rds!cluster-...`), for a role that can replicate and create a publication. On RDS and Aurora the master user has both (`rds_replication` and `rds_superuser`), and the DDL trigger needs `rds_superuser` or a superuser
 - egress from the DB subnets to S3, Secrets Manager, SSM, `truststore.pki.rds.amazonaws.com`, `ghcr.io` and `pkg-containers.githubusercontent.com`, which the proxy host needs at boot
 - AWS credentials with the [operator policy](skills/valkey-pg/reference/operator-iam-policy.json)
-- Docker on the machine you run the CLI from
+- Docker on the machine you run the CLI from, or Go 1.27.5+ and zig to build from source until the first image release
 
 The full list is in [docs/getting-started.md](docs/getting-started.md#prerequisites).
 
@@ -40,8 +59,8 @@ The full list is in [docs/getting-started.md](docs/getting-started.md#prerequisi
 Fill in your values and give this prompt to any coding agent that can run shell commands:
 
 ```text
-Add ElastiCache for Valkey as a read cache in front of my Amazon RDS for PostgreSQL database, using valkey-pg.
-My RDS instance identifier is <instance-id>, the database is <database>, and the region is <region>.
+Add ElastiCache for Valkey as a read cache in front of my PostgreSQL database, using valkey-pg.
+My database is <RDS instance id, Aurora cluster id, or host:port>, the database name is <database>, and the region is <region>.
 Follow https://github.com/meet-bhagdev/valkey-pg/blob/main/AGENT-SETUP.md step by step.
 Ask me before you create anything, and separately before any reboot.
 ```
@@ -63,14 +82,23 @@ The CLI runs from the image, so there is nothing to build or install besides Doc
 
 ```bash
 alias valkey-pg='docker run --rm -it -v ~/.aws:/home/nonroot/.aws:ro -e AWS_PROFILE -e AWS_REGION ghcr.io/meet-bhagdev/valkey-pg:<version>'
-valkey-pg add --source <rds-instance-id> --db <database>
-valkey-pg status --name <rds-instance-id>-valkey
+valkey-pg add --source <rds-instance-id or aurora-cluster-id> --db <database>
+valkey-pg status --name <name>
 ```
+
+For PostgreSQL that `add` can't manage, such as a server on EC2, give its address, a subnet the proxy can reach it from, and a secret for its role. `add` never changes or restarts that database.
+
+```bash
+valkey-pg add --upstream <host:5432> --name <name> --subnet-id <subnet-id> --db <database> \
+  --db-secret-arn <secret-arn> --client-sg <app-sg> --source-sg <database-sg> --upstream-ca <ca.pem>
+```
+
+Until the first image release, build the CLI from source with `make build dist` and run `bin/valkey-pg` in place of the alias. A source build uploads `dist/valkey-pg-linux-arm64` to the proxy host instead of pinning an image.
 
 Replace `<version>` with a release tag such as `v0.1.0`. Images exist only for version tags that have been pushed, and the [package page](https://github.com/meet-bhagdev/valkey-pg/pkgs/container/valkey-pg) lists them. `-it` keeps the approval prompts interactive, and the `~/.aws` mount is read-only. A profile whose `credential_process` helper lives outside the container can't sign in from inside it. Export short-lived keys first with `eval "$(aws configure export-credentials --format env)"`, then pass `-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION` in place of the mount and `-e AWS_PROFILE`. Do the same on Linux when your credential files are mode 600, because the image runs as uid 65532.
 
 > [!WARNING]
-> If `rds.logical_replication` is off, `add` reboots the primary to turn it on (1 min 21 s in our run), and only after asking. `--yes` alone never reboots. It also needs `--allow-reboot`.
+> On RDS and Aurora, if `rds.logical_replication` is off, `add` reboots the primary (on Aurora, the writer) to turn it on (1 min 21 s in our run), and only after asking. With `--upstream` it never touches the database. `--yes` alone never reboots. It also needs `--allow-reboot`.
 
 `add` lists every resource and asks before creating anything. The proxy host runs the same image, pinned to the digest that `<version>` points to, and that digest is in the list you approve. The first run took 12 min 19 s including that reboot, and a run on a primary that already had logical replication on took 10 min 24 s, mostly ElastiCache creation. Point the read connection string at the printed endpoint with `sslmode=require` and the usual password. `valkey-pg remove --name <name>` deletes what `add` created and leaves `rds.logical_replication` on.
 
@@ -80,12 +108,15 @@ Replace `<version>` with a release tag such as `v0.1.0`. Images exist only for v
 
 ```bash
 read -rs VALKEY_PG_DB_PASSWORD && export VALKEY_PG_DB_PASSWORD   # the role's password, kept out of history
+export VALKEY_PG_VALKEY_PASSWORD="$(openssl rand -hex 24)"          # Valkey keeps AUTH on
 docker network create valkey-pg
-docker run -d --name valkey --network valkey-pg valkey/valkey:9
+docker run -d --name valkey --network valkey-pg -e VALKEY_PG_VALKEY_PASSWORD valkey/valkey:9 \
+  sh -c 'exec valkey-server --requirepass "$VALKEY_PG_VALKEY_PASSWORD"'
 docker run -d --name valkey-pg --network valkey-pg -p 127.0.0.1:6432:5432 \
-  --read-only --cap-drop ALL --security-opt no-new-privileges -e VALKEY_PG_DB_PASSWORD \
+  --read-only --cap-drop ALL --security-opt no-new-privileges -e VALKEY_PG_DB_PASSWORD -e VALKEY_PG_VALKEY_PASSWORD \
   ghcr.io/meet-bhagdev/valkey-pg:<version> serve --listen 0.0.0.0:5432 \
-  --upstream <host>:5432 --upstream-ca system --db <database> --db-user <user> --valkey valkey:6379
+  --upstream <host>:5432 --upstream-ca system --db <database> --db-user <user> --valkey valkey:6379 \
+  --valkey-password-env VALKEY_PG_VALKEY_PASSWORD
 psql "host=127.0.0.1 port=6432 dbname=<database> user=<user> sslmode=require"
 ```
 

@@ -5,7 +5,7 @@ These instructions are for an AI coding agent. Your user already runs an Amazon 
 [skills/valkey-pg/SKILL.md](skills/valkey-pg/SKILL.md) is the authority for operating valkey-pg. This page puts its steps in order for a first install and adds what an agent needs to know along the way. If the two ever disagree, follow SKILL.md and tell the user about the difference.
 
 > [!IMPORTANT]
-> valkey-pg is a proof of concept, not a supported product or an AWS service. It has no high availability (one proxy host, one cache node), it is tested only on RDS for PostgreSQL 18.7, and it rejects Aurora. Read the [hard rules](#hard-rules) before you run anything. They apply at every step.
+> valkey-pg is a proof of concept, not a supported product or an AWS service. It has no high availability (one proxy host, one cache node), it is tested on Amazon RDS for PostgreSQL 18.7 and Aurora PostgreSQL 18.7, and its integration suite runs against self-managed PostgreSQL 18. Read the [hard rules](#hard-rules) before you run anything. They apply at every step.
 
 ## Values you will use
 
@@ -57,7 +57,7 @@ Check each field:
 
 | Field | Expect | If not |
 |---|---|---|
-| `engine` | `postgres` | Stop. Aurora and other engines are not supported. |
+| `engine` | `postgres` | For `aurora-postgresql`, follow the Aurora note below this table. Stop for any other engine. |
 | `version` | 14 or later | Stop below 14. On any version other than 18.7, tell the user it is untested. |
 | `status` | `available` | Wait, or ask the user. |
 | `replicaOf` | `null` | This is a read replica. Ask the user to confirm its primary (the value shown) as `<instance-id>`, and start this step again. |
@@ -66,7 +66,11 @@ Check each field:
 
 Use the `masterSecret` ARN, or the ARN the user sent, as `<secret-arn>`. `valkey-pg add` finds an RDS-managed master secret on its own, so pass `--db-secret-arn` to `add` only for a secret the user created. The role in the secret needs `rds_replication` and must own the tables to cache, and the DDL event trigger also needs `rds_superuser`. The master user has both. Tell the user that tables the role doesn't own won't be cached.
 
-RDS-managed secrets have names that start with `rds!`, and the current `add` rejects any ARN with a `!` in it as `invalid --db-secret-arn`. The preview in step 5 shows this before anything changes. If it happens, ask the user to create a secret of their own as in the last table row, with a name without `!`, and pass its ARN with `--db-secret-arn`. `fit` accepts either ARN.
+RDS-managed secrets have names that start with `rds!db-` or `rds!cluster-`, and `add` and `fit` accept them.
+
+For Aurora PostgreSQL, the user can give the cluster identifier or any instance in it, and `add --source` resolves the cluster. Inspect it with `aws rds describe-db-clusters --region <region> --db-cluster-identifier <cluster-id> --query 'DBClusters[0].[Engine,EngineVersion,Status,DBClusterParameterGroup,DatabaseName,MasterUserSecret.SecretArn]'` and check the same rows as above against the cluster. The parameter group is the DB cluster parameter group, it must not be `default.*`, and a reboot applies to the writer. valkey-pg follows the cluster endpoint, so a failover needs no change.
+
+For PostgreSQL that `add` can't inspect, such as a server on EC2 or in another cloud over a VPN, use `add --upstream <host:port>`. Ask the user for the address, a private subnet in this account that can reach it, the ARN of a secret for its role, the security group of the database (for `--source-sg`) and of the app (for `--client-sg`), and the CA that signed its certificate (`--upstream-ca`, or `system` for a public CA). Ask them to confirm `SHOW wal_level` returns `logical` and that the role has `REPLICATION` and `CREATE` on the database. `add --upstream` never changes or restarts that database. The [skill](skills/valkey-pg/SKILL.md#prerequisites) has the details for both.
 
 If any AWS call fails with `AccessDenied`, tell the user which action failed and point them at the [operator policy](skills/valkey-pg/reference/operator-iam-policy.json), whose `REPLACE_WITH_*` values they fill in. Don't change IAM yourself.
 
