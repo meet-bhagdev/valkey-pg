@@ -69,11 +69,20 @@ Each case runs one transcript program directly against Postgres and then twice t
 
 The script uses the same local Postgres and Valkey as the integration tests, plus an existing database `valkey_pg_drivers`. It installs the drivers into `test/drivers/.deps` and writes results to `test/drivers/out/results.md`. Set `PGBIN`, `NODE`, `JAVA`, `PYBASE` and `RUBY` if its defaults don't match your machine. We have not tried Rust drivers or Npgsql.
 
+## Container image
+
+```bash
+docker build --build-arg VERSION=v0.0.0-test -t valkey-pg:test .
+test/image/smoke.sh valkey-pg:test v0.0.0-test
+```
+
+The smoke test checks `version` and `--help`, then starts `postgres:18` with `wal_level=logical` and `valkey/valkey:9` on a private Docker network. It runs the image's `serve` with a read-only root file system and no capabilities, sends one SELECT twice through it with psql over TLS, and requires a cache hit on the status endpoint. Only the status port is published, on 127.0.0.1. [The image workflow](../.github/workflows/image.yml) runs it on native amd64 and arm64 runners for every pull request, push to main and version tag, before anything is pushed. A local arm64 build passed it on December 29, 2026 with 1 hit and 1 miss.
+
 ## AWS end to end
 
 `valkey-pg add`, `valkey-pg status` and `valkey-pg remove` ran against a real RDS for PostgreSQL 18.7 primary. The runs checked that
 - a second replica on the same primary came up, and removing it left the first untouched
-- the proxy host downloaded the binary with a bucket-owner check and a SHA-256 check
+- the proxy host downloaded the binary with a bucket-owner check and a SHA-256 check. Those runs predate the image, and the image path on the proxy host (Docker, pulled by digest) has not run against AWS yet
 - the proxy host had no public IP
 - deletes touched only resources tagged for the replica
 

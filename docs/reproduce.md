@@ -2,6 +2,8 @@
 
 `make base` creates a VPC with private subnets and a NAT gateway, an RDS for PostgreSQL 18.7 primary and read replica (db.r8g.2xlarge), and a c8g.4xlarge bench host reached through SSM. With valkey-pg added, it costs a few dollars per hour.
 
+The scripts copy a linux/arm64 binary to the bench host, so this page builds from source with the tools in [CONTRIBUTING.md](../CONTRIBUTING.md#build-from-source).
+
 ```bash
 export AWS_REGION=us-east-1
 make base                                 # about 25 min

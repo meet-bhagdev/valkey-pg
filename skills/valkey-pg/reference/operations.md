@@ -16,7 +16,8 @@ Useful commands on the proxy host:
 |---|---|
 | Logs | `journalctl -u valkey-pg --no-pager -n 100` |
 | Full status JSON (counters, bypass reasons, change-stream lag, hit latency) | `curl -s localhost:9187/status` |
-| Current flags | `systemctl cat valkey-pg` |
+| Current flags and the pinned image | `systemctl cat valkey-pg` |
+| Image pull and boot log | `tail -50 /var/log/cloud-init-output.log` |
 | Change freshness | `sed -i -E 's/--max-staleness [^ ]+/--max-staleness 5s/' /etc/systemd/system/valkey-pg.service && systemctl daemon-reload && systemctl restart valkey-pg` |
 | Restart (cache starts cold, reads go to the primary until it warms) | `systemctl restart valkey-pg` |
 
@@ -37,7 +38,7 @@ The session runs until someone stops it, so the user runs it in their own termin
 
 ## Measure fit with `valkey-pg fit`
 
-`valkey-pg fit` reads `pg_stat_statements` and reports the share of SELECT time that valkey-pg could cache. It works with any PostgreSQL. The extension must be in `shared_preload_libraries` and created with `CREATE EXTENSION pg_stat_statements`. A role without `pg_read_all_stats` sees only its own statements, and `fit` prints how many it couldn't see. Run it from any host that can reach the database, for example the proxy host after `valkey-pg add`:
+`valkey-pg fit` reads `pg_stat_statements` and reports the share of SELECT time that valkey-pg could cache. It works with any PostgreSQL. The extension must be in `shared_preload_libraries` and created with `CREATE EXTENSION pg_stat_statements`. A role without `pg_read_all_stats` sees only its own statements, and `fit` prints how many it couldn't see. Run it from any host that can reach the database, for example the proxy host after `valkey-pg add`. There `/opt/valkey-pg/valkey-pg` runs the same pinned image as the service, with the CA bundle mounted.
 
 ```bash
 /opt/valkey-pg/valkey-pg fit --upstream <endpoint>:5432 --upstream-ca /opt/valkey-pg/rds-ca.pem --db <db> --db-secret-arn <arn> --region <region>
@@ -60,4 +61,4 @@ Run it against each read replica as well. Read traffic usually lands there, and 
 
 ## Costs to mention to users
 
-A running valkey-pg replica bills for one ElastiCache node and one EC2 instance, plus small amounts for Secrets Manager, S3 and data transfer. The demo environment (`make base`) adds two RDS instances, a NAT gateway and a bench host. Remove what you don't use.
+A running valkey-pg replica bills for one ElastiCache node and one EC2 instance, plus small amounts for Secrets Manager and data transfer, and S3 when an `--upstream-ca` file is uploaded. The demo environment (`make base`) adds two RDS instances, a NAT gateway and a bench host. Remove what you don't use.

@@ -14,13 +14,14 @@ These instructions are for an AI coding agent. Your user already runs an Amazon 
 | `<instance-id>` | RDS DB instance identifier of the primary | the user, step 1 |
 | `<database>` | the one database valkey-pg serves | the user, step 1 |
 | `<region>` | AWS region of the instance, such as `us-east-1` | the user, step 1, confirmed in step 2 |
+| `<version>` | valkey-pg release tag, such as `v0.1.0` | step 3 |
 | `<secret-arn>` | Secrets Manager ARN for the database role | step 2 |
 | `<param-group>`, `<endpoint>`, `<port>`, `<sg-ids>` | the instance's DB parameter group, address, port and security groups | step 2 |
 | `<name>` | replica name, `<instance-id>-valkey` by default | step 5 |
 | `<proxy-host>` | the endpoint host that `add` prints | step 7 |
 | `<user>` | the database user the app connects as | the user, step 8 |
 
-Agent shells often drop environment variables and the working directory between commands. So pass `--region <region>` to every `aws` and `valkey-pg` command, and run `bin/valkey-pg` from the repo root.
+Agent shells often drop environment variables, aliases and the working directory between commands. So pass `--region <region>` to every `aws` and `valkey-pg` command, and write out the whole `docker run` line from step 3 in every `valkey-pg` command.
 
 ## 1. Ask the user
 
@@ -69,36 +70,33 @@ RDS-managed secrets have names that start with `rds!`, and the current `add` rej
 
 If any AWS call fails with `AccessDenied`, tell the user which action failed and point them at the [operator policy](skills/valkey-pg/reference/operator-iam-policy.json), whose `REPLACE_WITH_*` values they fill in. Don't change IAM yourself.
 
-## 3. Get valkey-pg and build it
+## 3. Get the valkey-pg image
 
-There are no release binaries, so you clone the repository and build it. If you already cloned it to read this page, use that clone and skip to item 2.
+valkey-pg ships as one container image, `ghcr.io/meet-bhagdev/valkey-pg`, with the CLI and the proxy. Nothing is built or installed besides Docker.
 
-1. Clone it.
-
-   ```bash
-   git clone https://github.com/meet-bhagdev/valkey-pg.git
-   cd valkey-pg
-   ```
-
-2. Check the toolchain.
+1. Check that Docker runs. If it doesn't, tell the user and ask before you install anything.
 
    ```bash
-   go version     # must be go1.27.5 or later (go.mod)
-   zig version    # must run, because make dist cross-compiles the proxy binary with zig cc
-   cc --version   # must run, because libpg_query builds with cgo
+   docker version --format '{{.Server.Version}}'
    ```
 
-   If something is missing, tell the user what to install and ask before you install anything.
-
-3. Build both binaries from the repo root.
+2. Pick `<version>`. Images are published only for version tags, and `latest` is the newest release. Use the version this prints, or the one the user names. If the image isn't found, stop and tell the user that no version is published yet.
 
    ```bash
-   make build dist
+   docker run --rm ghcr.io/meet-bhagdev/valkey-pg:latest version
    ```
 
-   This writes `bin/valkey-pg` for this machine and `dist/valkey-pg-linux-arm64` for the proxy host. The first build takes about 1 minute, mostly libpg_query. `valkey-pg add` uploads `dist/valkey-pg-linux-arm64` relative to the current directory unless you pass `--binary`, so run every `bin/valkey-pg` command from the repo root.
+3. On this page, `valkey-pg <args>` stands for this line.
 
-4. Read [skills/valkey-pg/SKILL.md](skills/valkey-pg/SKILL.md) in the clone if you haven't yet.
+   ```bash
+   docker run --rm -v ~/.aws:/home/nonroot/.aws:ro -e AWS_PROFILE -e AWS_REGION ghcr.io/meet-bhagdev/valkey-pg:<version> <args>
+   ```
+
+   - Leave out `-it`. Agent shells have no terminal, and `-t` fails without one. Without `-i` the CLI's prompts read empty input and answer no, which is what the previews below rely on.
+   - The `~/.aws` mount is read-only. If a `valkey-pg` command fails with `credential_process`, `executable file not found` or `failed to get shared config profile`, the profile can't be used inside the container. Then export short-lived keys in the same command, so no key appears in it, and drop the mount and `-e AWS_PROFILE`, as in `eval "$(aws configure export-credentials --format env)" && docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION ghcr.io/meet-bhagdev/valkey-pg:<version> <args>`.
+   - `valkey-pg version` must print `valkey-pg <version>`.
+
+4. Read [skills/valkey-pg/SKILL.md](skills/valkey-pg/SKILL.md) if you haven't yet.
 
 ## 4. Check the fit
 
@@ -106,9 +104,12 @@ Compare the workload with the table in [SKILL.md](skills/valkey-pg/SKILL.md#does
 
 Then measure with `valkey-pg fit`. It reads `pg_stat_statements` and reports the share of SELECT time valkey-pg would cache. It connects to the database, so it works only from a shell that can reach `<endpoint>:<port>`, usually a host in the same VPC. It also reads `<secret-arn>`, which needs `secretsmanager:GetSecretValue`, and the operator policy doesn't grant that.
 
+The CA bundle must be mounted into the container, so this command is written out in full.
+
 ```bash
 curl -fsSL -o /tmp/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
-bin/valkey-pg fit --upstream <endpoint>:<port> --upstream-ca /tmp/rds-ca.pem \
+docker run --rm -v ~/.aws:/home/nonroot/.aws:ro -v /tmp/rds-ca.pem:/rds-ca.pem:ro -e AWS_PROFILE -e AWS_REGION \
+  ghcr.io/meet-bhagdev/valkey-pg:<version> fit --upstream <endpoint>:<port> --upstream-ca /rds-ca.pem \
   --db <database> --db-secret-arn <secret-arn> --region <region>
 ```
 
@@ -151,16 +152,16 @@ Nothing in this step changes anything.
 
    If no rule that covers `<port>` names a source group (only CIDR ranges), `add` would stop with `no client security groups found; pass --client-sg`. Ask the user for the security group IDs of the app hosts and pass them as `--client-sg <sg-id>,<sg-id>`. Never use CIDR ranges.
 
-4. Preview `add`. Without `--yes`, `add` stops at its first question, and with empty input it answers no and exits. Everything before that question only reads.
+4. Preview `add`. Without `--yes`, `add` stops at its first question, and with the container's empty input it answers no and exits. Everything before that question only reads.
 
    ```bash
-   bin/valkey-pg add --source <instance-id> --db <database> --region <region> < /dev/null
+   valkey-pg add --source <instance-id> --db <database> --region <region>
    ```
 
    Also pass `--db-secret-arn`, `--name` or `--client-sg` if steps 2 and 5 called for them. The preview ends with an error that contains `aborted`. That is expected. Don't rerun it with `--yes` until step 6 is done.
    - With logical replication on, it prints the inspected source, `already on`, the resource list below, and `error: aborted`.
    - With logical replication off, it prints the reboot notice and `error: aborted: logical replication is required`, before the resource list. Show the user the list below instead.
-   - Any other error (default parameter group, missing secret, missing `dist/` binary) is a missing prerequisite. Match it in [troubleshooting.md](skills/valkey-pg/reference/troubleshooting.md#errors-from-valkey-pg-add).
+   - Any other error (default parameter group, missing secret, an image that isn't published) is a missing prerequisite. Match it in [troubleshooting.md](skills/valkey-pg/reference/troubleshooting.md#errors-from-valkey-pg-add).
 
 With the defaults, `add` prints this resource list:
 
@@ -168,11 +169,12 @@ With the defaults, `add` prints this resource list:
       This creates, tagged valkey-pg-replica=<name>:
         - ElastiCache for Valkey cache.r8g.xlarge, one node, TLS + AUTH, in <az>
         - EC2 c8g.2xlarge proxy host (no public IP), two security groups, an IAM role
-        - Secrets Manager secret valkey-pg/<name>/valkey, S3 bucket valkey-pg-artifacts-<account>-<region> (private, created if missing)
+        - Secrets Manager secret valkey-pg/<name>/valkey
+        - the proxy host runs image ghcr.io/meet-bhagdev/valkey-pg@sha256:<digest> (ghcr.io/meet-bhagdev/valkey-pg:<version>)
         - on <instance-id>: one security-group rule, publication valkey_pg_<name>, event trigger valkey_pg_ddl, schema valkey_pg
 ```
 
-In the publication name, hyphens become underscores (`valkey_pg_orders_db_valkey` for `orders-db-valkey`). The IAM role comes with an instance profile, and ElastiCache also gets a cache subnet group `valkey-pg-<name>`.
+In the publication name, hyphens become underscores (`valkey_pg_orders_db_valkey` for `orders-db-valkey`). The IAM role comes with an instance profile, and ElastiCache also gets a cache subnet group `valkey-pg-<name>`. The proxy host pulls exactly the digest shown, so the image can't change after approval.
 
 ## 6. Get the user's approval
 
@@ -181,9 +183,9 @@ Ask for two separate approvals in the conversation, and wait for an explicit yes
 Approval 1 covers the resources. Show the user:
 
 - the account, role and region from step 2, and whether the database is production
-- the replica name and the resource list from step 5
+- the replica name and the resource list from step 5, including the pinned image digest
 - the changes on the primary, which are one security-group rule, the publication, the event trigger and schema, and a temporary replication slot while the proxy runs
-- the cost of the defaults, which bill for one ElastiCache node and one EC2 instance, $490.80 a month at us-east-1 on-demand list prices on December 29, 2026, plus small Secrets Manager, S3 and data transfer charges. Other regions differ.
+- the cost of the defaults, which bill for one ElastiCache node and one EC2 instance, $490.80 a month at us-east-1 on-demand list prices on December 29, 2026, plus small Secrets Manager and data transfer charges. Other regions differ.
 - the added load on the primary, where every cache miss and refresh runs. In the benchmark, primary CPU rose from 1% to between 18% and 51%, and write p99 from 3.8 ms to 72 ms. A busy primary may need a larger instance.
 
 Approval 2 covers the reboot. Ask for it only if step 5 found that `add` must reboot. Show the impact from step 5 and ask separately. Approving the resources does not approve the reboot. If the user declines, stop, because valkey-pg needs logical replication. They can turn it on and reboot in their own maintenance window, and you then run step 7 without `--allow-reboot`.
@@ -195,7 +197,7 @@ Approval 2 covers the reboot. Ask for it only if step 5 found that `add` must re
 Run this after approval 1, and after approval 2 if a reboot is needed.
 
 ```bash
-bin/valkey-pg add --source <instance-id> --db <database> --region <region> --yes
+valkey-pg add --source <instance-id> --db <database> --region <region> --yes
 ```
 
 - Add `--allow-reboot` only if the user gave approval 2 in this conversation. Without it, `add --yes` stops with `the primary needs a reboot` before it touches the parameter.
@@ -216,7 +218,7 @@ Valkey read replica <name> is ready  (<duration> total)
 ## 8. Verify
 
 ```bash
-bin/valkey-pg status --name <name> --region <region>
+valkey-pg status --name <name> --region <region>
 ```
 
 Expect `ready`, the endpoint, and `tables N cacheable of M` with N above 0. If N is below M, some tables aren't cached, usually because they have no primary key or the role doesn't own them. Explain each with [troubleshooting.md](skills/valkey-pg/reference/troubleshooting.md). `--json` prints the raw status document.
@@ -254,23 +256,23 @@ If step 4 couldn't run `fit`, offer to run it now on the proxy host through SSM 
 ## 10. Roll back with `remove`
 
 1. Ask the user to switch the app's read connection string back to its previous endpoint first.
-2. Preview. Without `--yes` and with empty input, `remove` prints what it would delete, then exits with `aborted` and changes nothing.
+2. Preview. Without `--yes` and with the container's empty input, `remove` prints what it would delete, then exits with `aborted` and changes nothing.
 
    ```bash
-   bin/valkey-pg remove --name <name> --region <region> < /dev/null
+   valkey-pg remove --name <name> --region <region>
    ```
 
 3. Show the user what is deleted and what stays, and wait for approval. Then run:
 
    ```bash
-   bin/valkey-pg remove --name <name> --region <region> --yes
+   valkey-pg remove --name <name> --region <region> --yes
    ```
 
    It took 5 min 32 s in our run, mostly Valkey deletion.
 
 `remove` deletes only resources tagged `valkey-pg-replica=<name>`:
 
-- the proxy EC2 host, and its binary in the artifact bucket
+- the proxy EC2 host
 - the ElastiCache replication group and the cache subnet group `valkey-pg-<name>`
 - the two security groups, and the IAM role and instance profile `valkey-pg-<name>-proxy`
 - the secret `valkey-pg/<name>/valkey`, at once with no recovery window, because its token only protected the deleted cache
@@ -280,7 +282,7 @@ It leaves:
 
 - the primary and its data
 - `rds.logical_replication = 1`. Turning it off takes another reboot, and that is the user's decision.
-- the artifact bucket `valkey-pg-artifacts-<account>-<region>`
+- the artifact bucket `valkey-pg-artifacts-<account>-<region>`, if a replica added from a source build created one
 - any secret, parameter group or security group the user created
 
 If `remove` warns that there is no running proxy host, the publication may still be on the primary. Tell the user, and show them the `dbclean` command it prints.
@@ -307,5 +309,5 @@ When you finish, or stop early, tell the user:
 - [ ] the endpoint and connection string, with no password
 - [ ] the one app change, the 2 s freshness window, and the autocommit note
 - [ ] to watch primary CPU and write latency
-- [ ] how to remove it (`bin/valkey-pg remove --name <name> --region <region>`) and what stays
+- [ ] how to remove it (`valkey-pg remove --name <name> --region <region>`) and what stays
 - [ ] anything you skipped, any error, and anything that disagreed with SKILL.md
