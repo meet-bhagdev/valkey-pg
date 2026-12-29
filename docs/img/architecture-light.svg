@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="420" viewBox="0 0 830 420" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Today versus with valkey-pg</title>
+<desc id="d">Left, today: the application sends reads to three RDS read replicas, each a full copy that replays every write from the PostgreSQL primary and runs every query. Right, with valkey-pg: the application sends reads to the valkey-pg proxy, repeated reads are answered from Valkey, a miss runs once on the primary, and the primary's change stream keeps the cache fresh.</desc>
+<g>
+<rect x="0.5" y="0.5" width="406" height="375" rx="18" fill="#f5f5f7" stroke="none"/>
+<text x="24" y="40" font-size="17" font-weight="600" fill="#1d1d1f" text-anchor="start">Today</text>
+<text x="383" y="40" font-size="13" font-weight="400" fill="#6e6e73" text-anchor="end">RDS read replicas</text>
+<rect x="24.5" y="60.5" width="358" height="43" rx="12" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="203.5" y="87" font-size="14" font-weight="600" fill="#1d1d1f" text-anchor="middle">Application</text>
+<line x1="78.5" y1="106" x2="78.5" y2="167" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round"/><polyline points="74.19,161.48 78.5,167 82.81,161.48" fill="none" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="78.5" y1="302" x2="78.5" y2="237" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="4 4"/><polyline points="82.81,242.52 78.5,237 74.19,242.52" fill="none" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="24.5" y="170.5" width="108" height="63" rx="12" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="78.5" y="198" font-size="14" font-weight="600" fill="#1d1d1f" text-anchor="middle">Read replica</text>
+<text x="78.5" y="216" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="middle">full copy</text>
+<line x1="203.5" y1="106" x2="203.5" y2="167" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round"/><polyline points="199.19,161.48 203.5,167 207.81,161.48" fill="none" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="203.5" y1="302" x2="203.5" y2="237" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="4 4"/><polyline points="207.81,242.52 203.5,237 199.19,242.52" fill="none" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="149.5" y="170.5" width="108" height="63" rx="12" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="203.5" y="198" font-size="14" font-weight="600" fill="#1d1d1f" text-anchor="middle">Read replica</text>
+<text x="203.5" y="216" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="middle">full copy</text>
+<line x1="328.5" y1="106" x2="328.5" y2="167" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round"/><polyline points="324.19,161.48 328.5,167 332.81,161.48" fill="none" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="328.5" y1="302" x2="328.5" y2="237" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="4 4"/><polyline points="332.81,242.52 328.5,237 324.19,242.52" fill="none" stroke="#8e8e93" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="274.5" y="170.5" width="108" height="63" rx="12" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="328.5" y="198" font-size="14" font-weight="600" fill="#1d1d1f" text-anchor="middle">Read replica</text>
+<text x="328.5" y="216" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="middle">full copy</text>
+<text x="87.5" y="141.0" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="start">reads</text>
+<text x="87.5" y="266.0" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="start">replays</text>
+<text x="87.5" y="282.0" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="start">every write</text>
+<rect x="24.5" y="304.5" width="358" height="51" rx="12" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="203.5" y="327" font-size="14" font-weight="600" fill="#1d1d1f" text-anchor="middle">PostgreSQL primary</text>
+<text x="203.5" y="344" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="middle">Amazon RDS for PostgreSQL</text>
+</g>
+<g transform="translate(423,0)">
+<rect x="0.5" y="0.5" width="406" height="375" rx="18" fill="#f5f5f7" stroke="none"/>
+<text x="24" y="40" font-size="17" font-weight="600" fill="#1d1d1f" text-anchor="start">With valkey-pg</text>
+<text x="383" y="40" font-size="13" font-weight="400" fill="#6e6e73" text-anchor="end">read-through cache</text>
+<rect x="24.5" y="60.5" width="358" height="43" rx="12" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="203.5" y="87" font-size="14" font-weight="600" fill="#1d1d1f" text-anchor="middle">Application</text>
+<line x1="99.0" y1="106" x2="99.0" y2="167" stroke="#0071e3" stroke-width="1.5" stroke-linecap="round"/><polyline points="94.69,161.48 99.0,167 103.31,161.48" fill="none" stroke="#0071e3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="108.0" y="141.0" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="start">reads</text>
+<line x1="177" y1="202.0" x2="222" y2="202.0" stroke="#0071e3" stroke-width="1.5" stroke-linecap="round"/><polyline points="216.48,206.31 222,202.0 216.48,197.69" fill="none" stroke="#0071e3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="54" y1="236" x2="54" y2="301" stroke="#0071e3" stroke-width="1.5" stroke-linecap="round"/><polyline points="49.69,295.48 54,301 58.31,295.48" fill="none" stroke="#0071e3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="144" y1="302" x2="144" y2="237" stroke="#0071e3" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="4 4"/><polyline points="148.31,242.52 144,237 139.69,242.52" fill="none" stroke="#0071e3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="63" y="266.0" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="start">a miss</text>
+<text x="63" y="282.0" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="start">runs once</text>
+<text x="153" y="266.0" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="start">change stream</text>
+<text x="153" y="282.0" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="start">keeps the cache fresh</text>
+<rect x="24" y="170" width="150" height="64" rx="12" fill="#ffffff"/><rect x="24" y="170" width="150" height="64" rx="12" fill="#0071e3" fill-opacity="0.07" stroke="#0071e3" stroke-width="1.5"/>
+<text x="99.0" y="198" font-size="15" font-weight="600" fill="#0071e3" text-anchor="middle">valkey-pg</text>
+<text x="99.0" y="216" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="middle">Postgres proxy</text>
+<rect x="225.5" y="170.5" width="157" height="63" rx="12" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="304" y="198" font-size="14" font-weight="600" fill="#1d1d1f" text-anchor="middle">Valkey</text>
+<text x="304" y="216" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="middle">answers repeated reads</text>
+<rect x="24.5" y="304.5" width="358" height="51" rx="12" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="203.5" y="327" font-size="14" font-weight="600" fill="#1d1d1f" text-anchor="middle">PostgreSQL primary</text>
+<text x="203.5" y="344" font-size="12" font-weight="400" fill="#6e6e73" text-anchor="middle">Amazon RDS for PostgreSQL</text>
+</g>
+<text x="203.5" y="405" font-size="13" font-weight="400" fill="#6e6e73" text-anchor="middle">Every read runs on a full copy that replays every write.</text>
+<text x="626.5" y="405" font-size="13" font-weight="400" fill="#6e6e73" text-anchor="middle">Repeated reads come from Valkey, not the primary.</text>
+</svg>

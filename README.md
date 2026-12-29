@@ -11,25 +11,15 @@ valkey-pg sits between your application and an Amazon RDS for PostgreSQL primary
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    app["Application<br/>read connection string"]
-    subgraph host["valkey-pg proxy host"]
-        proxy["wire-protocol proxy"]
-        cdc["change-stream worker<br/>per-table generations"]
-    end
-    valkey[("ElastiCache for Valkey")]
-    primary[("RDS for PostgreSQL primary")]
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/img/architecture-light.svg">
+    <img src="docs/img/architecture-light.svg" width="830" alt="Two panels. Today: the application sends reads to three RDS read replicas, each a full copy that replays every write from the PostgreSQL primary. With valkey-pg: the application sends reads to the valkey-pg proxy, repeated reads are answered from Valkey, a miss runs once on the primary, and the primary's change stream keeps the cache fresh.">
+  </picture>
+</p>
 
-    app -- "Postgres protocol over TLS" --> proxy
-    proxy -- "get by key, fill on miss" --> valkey
-    proxy -- "misses, writes, uncacheable statements" --> primary
-    primary -- "pgoutput on a temporary slot" --> cdc
-    cdc -- "generation bumps" --> proxy
-    app -. "writes may also go direct" .-> primary
-```
-
-A hit is answered from Valkey with the exact bytes Postgres sent and never touches the primary. A miss runs on the primary, returns to the client, and fills Valkey.
+Writes go to the primary as before, directly or forwarded unchanged by valkey-pg, and are never cached. valkey-pg and Valkey run in private subnets next to the primary, and if the change stream or Valkey is unavailable, reads go to the primary.
 
 ## Getting started
 
