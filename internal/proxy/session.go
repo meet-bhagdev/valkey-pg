@@ -367,7 +367,16 @@ func (s *session) onParamStatus(body []byte) {
 		return
 	}
 	switch k {
-	case "application_name", "scram_iterations", "in_hot_standby":
+	case "in_hot_standby":
+		// The upstream is a standby: an Aurora reader, or the old primary that
+		// a writer endpoint still resolves to after a failover. Its data can
+		// trail the change stream, so a fill could store old rows under a
+		// newer generation. Forward everything (PostgreSQL 14+ reports this).
+		if v == "on" {
+			s.markNoCache("upstream_standby")
+		}
+		return
+	case "application_name", "scram_iterations":
 		return
 	}
 	s.params[k] = v

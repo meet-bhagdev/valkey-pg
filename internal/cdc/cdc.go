@@ -302,6 +302,9 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	if _, err := meta.Exec(ctx, `SET lock_timeout = '2s'`); err != nil {
 		return err
 	}
+	if err := r.checkPrimary(ctx, meta); err != nil {
+		return err
+	}
 	if err := r.ensurePublication(ctx, meta); err != nil {
 		return err
 	}
@@ -326,7 +329,9 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	res, err := pglogrepl.CreateReplicationSlot(ctx, conn, slot, "pgoutput",
 		pglogrepl.CreateReplicationSlotOptions{Temporary: true, Mode: pglogrepl.LogicalReplication, SnapshotAction: "NOEXPORT_SNAPSHOT"})
 	if err != nil {
-		return fmt.Errorf("create slot: %w", err)
+		// RDS and Aurora: rds.logical_replication=1 in the (cluster) parameter
+		// group, then a reboot. Elsewhere: wal_level=logical, then a restart.
+		return fmt.Errorf("create slot (needs wal_level=logical and the REPLICATION attribute or rds_replication): %w", err)
 	}
 	startLSN, err := pglogrepl.ParseLSN(res.ConsistentPoint)
 	if err != nil {
@@ -342,9 +347,10 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	// New epoch: nothing cached before this slot existed is ever read again.
 	r.St.applied.Store(uint64(startLSN))
 	r.St.tables.Range(func(_, v any) bool { v.(*tableGen).pendingFrom.Store(0); return true })
-	r.St.epoch.Store(randomEpoch())
+	epoch := randomEpoch()
+	r.St.epoch.Store(epoch)
 	r.St.ready.Store(true)
-	r.Log.Info("cdc streaming", "slot", slot, "start_lsn", startLSN.String(), "publication", r.Pub)
+	r.Log.Info("cdc streaming", "slot", slot, "start_lsn", startLSN.String(), "publication", r.Pub, "epoch", fmt.Sprintf("%016x", epoch))
 
 	loops.Add(1)
 	go func() { defer loops.Done(); r.catalogLoop(ctx, meta) }()
@@ -490,6 +496,26 @@ func (r *Runner) onDDL() {
 	}
 }
 
+// ErrReadOnlyUpstream means the change stream reached a standby. Run retries.
+var ErrReadOnlyUpstream = errors.New("upstream is read-only (a standby, an Aurora reader, or the old primary during a failover); the change stream needs the primary")
+
+// checkPrimary fails fast when the upstream is a standby. After a failover, a
+// writer endpoint (an Aurora cluster endpoint, a DNS name in front of a
+// Patroni or Multi-AZ primary) can resolve to the old primary, now read-only,
+// for a few seconds. Without this check the attempt fails later with a
+// misleading error (CREATE PUBLICATION, pg_hba, a missing DDL trigger).
+func (r *Runner) checkPrimary(ctx context.Context, c *pgx.Conn) error {
+	var standby bool
+	if err := c.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&standby); err != nil {
+		return fmt.Errorf("check primary: %w", err)
+	}
+	if standby {
+		r.St.C.Inc("cdc_upstream_read_only")
+		return ErrReadOnlyUpstream
+	}
+	return nil
+}
+
 func (r *Runner) ensurePublication(ctx context.Context, c *pgx.Conn) error {
 	var exists bool
 	if err := c.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)`, r.Pub).Scan(&exists); err != nil {
@@ -500,7 +526,7 @@ func (r *Runner) ensurePublication(ctx context.Context, c *pgx.Conn) error {
 	}
 	_, err := c.Exec(ctx, fmt.Sprintf(`CREATE PUBLICATION %s WITH (publish = 'insert, update, delete, truncate', publish_via_partition_root = true)`, pgx.Identifier{r.Pub}.Sanitize()))
 	if err != nil {
-		return fmt.Errorf("create publication (needs rds.logical_replication=1 and CREATE on the database): %w", err)
+		return fmt.Errorf("create publication (needs CREATE on the database): %w", err)
 	}
 	r.Log.Info("created publication", "name", r.Pub)
 	return nil
