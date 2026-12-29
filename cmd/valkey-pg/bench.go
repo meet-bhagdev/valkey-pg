@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -30,6 +31,7 @@ import (
 type endpoint struct {
 	addr string // host:port
 	tls  *tls.Config
+	alts []endpoint // more replicas behind the same side (--replica a,b,c), used round robin
 }
 
 type creds struct{ user, pass, db string }
@@ -48,6 +50,22 @@ func connector(ep endpoint, cr creds, app string) bench.Connector {
 	}
 }
 
+// spread connects each new connection to the next of ep and its alts, so a
+// side's readers (and their reconnects) divide evenly across the replicas.
+func spread(ep endpoint, cr creds, app string) bench.Connector {
+	if len(ep.alts) == 0 {
+		return connector(ep, cr, app)
+	}
+	all := []bench.Connector{connector(endpoint{addr: ep.addr, tls: ep.tls}, cr, app)}
+	for _, a := range ep.alts {
+		all = append(all, connector(a, cr, app))
+	}
+	var n atomic.Uint64
+	return func(ctx context.Context) (*pgx.Conn, error) {
+		return all[(n.Add(1)-1)%uint64(len(all))](ctx)
+	}
+}
+
 type benchConn struct {
 	f       dbFlags
 	replica *string
@@ -60,20 +78,28 @@ func (b benchConn) resolve(ctx context.Context) (primary, replica, valkey endpoi
 		return
 	}
 	cr = creds{cfg.User, cfg.Password, cfg.Database}
-	primary = endpoint{*b.f.upstream, cfg.TLS}
-	if *b.replica != "" {
-		h, _, _ := net.SplitHostPort(*b.replica)
+	primary = endpoint{addr: *b.f.upstream, tls: cfg.TLS}
+	for i, addr := range splitNonEmpty(*b.replica) {
+		h, _, e := net.SplitHostPort(addr)
+		if e != nil {
+			err = fmt.Errorf("--replica %q: %w", addr, e)
+			return
+		}
 		t, e := upstreamTLSConfig(*b.f.tlsMode, h, *b.f.ca)
 		if e != nil {
 			err = e
 			return
 		}
-		replica = endpoint{*b.replica, t}
+		if i == 0 {
+			replica = endpoint{addr: addr, tls: t}
+		} else {
+			replica.alts = append(replica.alts, endpoint{addr: addr, tls: t})
+		}
 	}
 	if *b.valkey != "" {
 		// The proxy presents a self-signed certificate: encrypted, not pinned
 		// (sslmode=require). Supply a real cert to valkey-pg serve for verify-full.
-		valkey = endpoint{*b.valkey, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}}
+		valkey = endpoint{addr: *b.valkey, tls: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}}
 	}
 	return
 }
@@ -81,7 +107,7 @@ func (b benchConn) resolve(ctx context.Context) (primary, replica, valkey endpoi
 func addBenchConn(fs *flag.FlagSet) benchConn {
 	return benchConn{
 		f:       addDBFlags(fs),
-		replica: fs.String("replica", "", "A: RDS read replica host:port"),
+		replica: fs.String("replica", "", "A: RDS read replica host:port, or several comma-separated to spread side A's readers across them"),
 		valkey:  fs.String("valkey-replica", "", "B: Valkey replica (valkey-pg) host:port"),
 	}
 }
@@ -286,6 +312,10 @@ func cmdBench(args []string) error {
 	cw := addCWFlags(fs)
 	cwAlign := fs.Bool("cw-align", true, "with CloudWatch on, idle before each side so its measured window starts just before a minute boundary")
 	live := fs.String("live", "", "serve live stats JSON on this address (used by valkey-pg dash)")
+	publishS3 := fs.String("publish-s3", "", "with --live: write the public live feed (site/FEED.md) to s3://bucket/key every 2 s")
+	feedWindow := fs.Duration("feed-window", 2*time.Second, "the Valkey replica's --max-staleness, as reported in the live feed")
+	maxQueue := fs.Duration("max-queue", 0, "with --read-rate: drop sends a reader is more than this behind on, as a timed-out request (0 = queue without limit, the benchmark default)")
+	trimAfter := fs.Duration("trim-new-orders", 0, "shop/dashboard: delete orders the writers inserted once older than this, so a long run doesn't grow the tables (0 = keep)")
 	_ = fs.Parse(args)
 
 	ctx := context.Background()
@@ -324,7 +354,7 @@ func cmdBench(args []string) error {
 			if replica.addr == "" {
 				return errors.New("side a needs --replica")
 			}
-			all = append(all, &bench.Side{Name: "A: RDS read replica", Read: connector(replica, cr, "valkey-pg-bench")})
+			all = append(all, &bench.Side{Name: "A: RDS read replica", Read: spread(replica, cr, "valkey-pg-bench")})
 		case "b":
 			if valkey.addr == "" {
 				return errors.New("side b needs --valkey-replica")
@@ -334,14 +364,37 @@ func cmdBench(args []string) error {
 			return fmt.Errorf("unknown side %q", s)
 		}
 	}
+	for _, sd := range all {
+		sd.MaxLag = *maxQueue
+	}
 	res := runResult{Workload: w.Name, Clients: *clients, ReadRate: *readRate, WriteRate: *writeRate, Duration: duration.String(),
 		Freshness: *freshness, Concurrent: *concurrent, Settle: settle.String(), Started: time.Now()}
 	var runs [][2]time.Time // per side: first traffic to last settled read, for the CloudWatch overlap check
 	var allWrites metrics.HistSnap
 	ws := &bench.WriteStats{}
-	lv := &liveState{sides: all, ws: ws, statusURL: *statusURL, workload: w.Name}
+	lv := &liveState{sides: all, ws: ws, statusURL: *statusURL, workload: w.Name, replicas: 1 + len(replica.alts)}
+	lv.lagUS.Store(-1)
 	if *live != "" {
 		go lv.serve(*live)
+		if replica.addr != "" {
+			go lv.watchReplicaLag(pconn)
+		}
+	}
+	if *publishS3 != "" {
+		if *live == "" {
+			return errors.New("--publish-s3 needs --live (use valkey-pg dash)")
+		}
+		pub, err := newPublisher(ctx, *bc.f.region, *publishS3, *readRate, *feedWindow)
+		if err != nil {
+			return fmt.Errorf("publish: %w", err)
+		}
+		go pub.run(lv, 2*time.Second)
+	}
+	if *trimAfter > 0 {
+		if *workload != "shop" && *workload != "dashboard" {
+			return errors.New("--trim-new-orders applies to the shop and dashboard workloads")
+		}
+		go trimNewOrders(pconn, bench.ShopSize(*shopScale).Orders, *trimAfter)
 	}
 
 	runSides := func(group []*bench.Side) error {

@@ -1,0 +1,15 @@
+# dependencies and build output
+node_modules/
+.next/
+out/
+/.amplify/
+*.tsbuildinfo
+next-env.d.ts
+
+# local env files and secrets (never commit)
+.env*
+.secrets/
+
+# logs and OS noise
+npm-debug.log*
+.DS_Store

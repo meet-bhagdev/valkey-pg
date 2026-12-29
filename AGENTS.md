@@ -18,8 +18,9 @@ valkey-pg is a Postgres wire-protocol proxy that answers repeated SELECTs from V
 | `internal/bench` | workloads, loaders, staleness probe, correctness checks |
 | `internal/wire` | minimal v3 protocol framing |
 | `internal/metrics` | counters and latency histograms |
-| `infra/base.yaml` | demo environment (CloudFormation) |
-| `scripts/` | demo-environment helpers over SSM; all source `scripts/lib.sh` |
+| `infra/base.yaml`, `infra/site.yaml` | demo environment, live feed bucket (CloudFormation) |
+| `scripts/` | demo-environment helpers over SSM; all source `scripts/lib.sh`. `live-demo.sh` runs the always-on demo service |
+| `site/` | public demo site on Amplify Gen 3. Its only input is the feed in `site/FEED.md`, which must never carry hostnames, IDs or error text |
 
 ## Build and test
 

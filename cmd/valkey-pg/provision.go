@@ -100,7 +100,7 @@ var (
 	nameRe      = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
 	identRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
 	dbInstRe    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]{0,62}$`)
-	secretArnRe = regexp.MustCompile(`^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$`)
+	secretArnRe = regexp.MustCompile(`^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$`)
 	hostRe      = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}$`)
 	typeRe      = regexp.MustCompile(`^[a-z0-9]+(\.[a-z0-9]+)+$`)
 	sgRe        = regexp.MustCompile(`^sg-[0-9a-f]{8,17}$`)

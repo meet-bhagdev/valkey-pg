@@ -522,7 +522,7 @@ func (r *Runner) installDDLTrigger(ctx context.Context, c *pgx.Conn) {
 		     FOR r IN SELECT p.pubname, n.nspname, c.relname
 		              FROM pg_publication_rel pr JOIN pg_publication p ON p.oid = pr.prpubid
 		              JOIN pg_class c ON c.oid = pr.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-		              WHERE p.pubname LIKE 'valkey-pg\_%' AND NOT (CASE c.relreplident
+		              WHERE p.pubname LIKE 'valkey\_pg\_%' AND NOT (CASE c.relreplident
 		         WHEN 'f' THEN true
 		         WHEN 'd' THEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND i.indimmediate)
 		         WHEN 'i' THEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisreplident)
@@ -734,7 +734,7 @@ func Teardown(ctx context.Context, cfg PGConfig, pub string) error {
 	// The event trigger and schema are shared by every valkey-pg replica of this
 	// database: drop them only when no other valkey-pg publication remains.
 	var others int
-	if err := c.QueryRow(ctx, `SELECT count(*) FROM pg_publication WHERE pubname LIKE 'valkey-pg\_%'`).Scan(&others); err != nil {
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM pg_publication WHERE pubname LIKE 'valkey\_pg\_%'`).Scan(&others); err != nil {
 		errs = append(errs, err.Error())
 	} else if others == 0 {
 		for _, s := range []string{`DROP EVENT TRIGGER IF EXISTS valkey_pg_ddl`, `DROP FUNCTION IF EXISTS valkey_pg.ddl_notify()`} {

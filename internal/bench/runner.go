@@ -35,6 +35,14 @@ type Side struct {
 	VerifyCut             atomic.Int64 // live mismatches still being re-checked when the window closed
 	LastErr               atomic.Value
 
+	// MaxLag bounds how far a paced reader may fall behind its schedule
+	// (0 = unbounded, the benchmark's default). Past it the reader drops the
+	// sends it missed, as a timed-out dashboard request would, and counts
+	// them in Shed. An always-on demo needs it: otherwise a side that can't
+	// keep up queues forever and its latency grows without limit.
+	MaxLag time.Duration
+	Shed   atomic.Int64
+
 	// Reads the harness itself sends through the side. On B they are in the
 	// proxy's hit and miss counters next to the workload's reads.
 	ProbeReads  atomic.Int64 // successful probe polls
@@ -250,6 +258,16 @@ func paceStart(scheduled, now time.Time) (sleep time.Duration, behind bool) {
 	return 0, true
 }
 
+// shedLag drops the sends a reader missed once it is more than maxLag behind
+// its schedule: it returns the new schedule (now) and how many sends it shed.
+func shedLag(scheduled, now time.Time, interval, maxLag time.Duration) (time.Time, int64) {
+	lag := now.Sub(scheduled)
+	if maxLag <= 0 || interval <= 0 || lag <= maxLag {
+		return scheduled, 0
+	}
+	return now, int64(lag / interval)
+}
+
 // paceInterval is each reader's send interval for a side-wide rate, 0 for
 // closed loop. Reader i starts i/clients of an interval late, so paced
 // readers don't all send in the same instant.
@@ -300,6 +318,13 @@ func RunReaders(ctx context.Context, s *Side, w *Workload, clients int, rate flo
 					var d time.Duration
 					if d, behind = paceStart(next, time.Now()); d > 0 && !sleepCtx(ctx, d) {
 						return
+					}
+					if behind {
+						var shed int64
+						if next, shed = shedLag(next, time.Now(), interval, s.MaxLag); shed > 0 {
+							s.Shed.Add(shed)
+							behind = false // the reader is back on schedule, sending now
+						}
 					}
 				}
 				c := lc.get(ctx)

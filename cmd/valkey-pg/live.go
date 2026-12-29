@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/meet-bhagdev/valkey-pg/internal/bench"
 	"github.com/meet-bhagdev/valkey-pg/internal/metrics"
@@ -32,6 +36,12 @@ type livePoint struct {
 	Sides    []liveSide `json:"sides"`
 	HitRate  *float64   `json:"hit_rate,omitempty"` // workload reads only: probe polls removed, counted as hits (a lower bound)
 	WritesPS float64    `json:"writes_ps"`
+	// PrimaryPS is the queries/s the Valkey replica forwarded to the primary:
+	// misses that ran (coalesced waiters excluded) plus bypassed statements.
+	PrimaryPS *float64 `json:"primary_reads_ps,omitempty"`
+	// ReplicaLagMS is the worst replay lag across side A's RDS replicas, as
+	// the primary reports it. Unlike the probe it has no 10 s ceiling.
+	ReplicaLagMS *float64 `json:"replica_lag_ms,omitempty"`
 }
 
 type liveState struct {
@@ -39,8 +49,48 @@ type liveState struct {
 	ws        *bench.WriteStats
 	statusURL string
 	workload  string
+	replicas  int          // RDS read replicas behind side A
+	lagUS     atomic.Int64 // worst replay lag in µs, -1 when unknown
 	mu        sync.Mutex
 	points    []livePoint
+}
+
+// watchReplicaLag samples the physical replicas' replay lag on the primary
+// every second. It counts only physical replication slots, so the change
+// stream's logical walsender doesn't count as a replica.
+func (l *liveState) watchReplicaLag(conn bench.Connector) {
+	var c *pgx.Conn
+	t := time.NewTicker(time.Second)
+	for range t.C {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if c == nil || c.IsClosed() {
+			var err error
+			if c, err = conn(ctx); err != nil {
+				c = nil
+				l.lagUS.Store(-1)
+				cancel()
+				continue
+			}
+		}
+		var n int
+		var lag *float64
+		err := c.QueryRow(ctx, `SELECT count(*), max(extract(epoch FROM r.replay_lag) * 1e6)::float8
+			FROM pg_stat_replication r JOIN pg_replication_slots s ON s.active_pid = r.pid
+			WHERE s.slot_type = 'physical'`).Scan(&n, &lag)
+		cancel()
+		switch {
+		case err != nil:
+			_ = c.Close(context.Background())
+			c = nil
+			l.lagUS.Store(-1)
+		case n < l.replicas:
+			l.lagUS.Store(-1) // a replica isn't streaming: its lag is unknown, not small
+		case lag == nil:
+			l.lagUS.Store(0) // replay_lag is NULL once a standby has caught up with no new WAL
+		default:
+			l.lagUS.Store(int64(*lag))
+		}
+	}
 }
 
 func (l *liveState) sample() {
@@ -123,6 +173,10 @@ func (l *liveState) sample() {
 			p.Sides = append(p.Sides, ls)
 			ps[i].ops, ps[i].errs = ops, errs
 		}
+		if us := l.lagUS.Load(); us >= 0 {
+			v := float64(us) / 1e3
+			p.ReplicaLagMS = &v
+		}
 		w := l.ws.Ops.Load()
 		p.WritesPS = float64(w-wops) / dt
 		wops = w
@@ -136,6 +190,10 @@ func (l *liveState) sample() {
 					if r, ok := d.WorkloadRate(pr - lastProbe); ok {
 						r *= 100
 						p.HitRate = &r
+					}
+					if fwd := d.Misses - (h.Coalesced - lastHit.Coalesced) + d.Bypass; fwd >= 0 && dt > 0 {
+						v := float64(fwd) / dt
+						p.PrimaryPS = &v
 					}
 				}
 			}

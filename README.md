@@ -267,8 +267,9 @@ Three code reviews and a security review found more than 40 bugs before release.
 | `internal/cache` | Valkey client, value encoding, optional in-process tier |
 | `internal/bench` | workloads, staleness probe, correctness checks |
 | `internal/wire`, `internal/metrics` | protocol framing, counters and histograms |
-| `infra/base.yaml` | demo environment (CloudFormation) |
-| `scripts/` | demo helpers over SSM, the run matrix, the live dashboard |
+| `infra/base.yaml`, `infra/site.yaml` | demo environment, and the live feed bucket for the demo site (CloudFormation) |
+| `scripts/` | demo helpers over SSM, the run matrix, the live dashboard, the always-on demo service |
+| `site/` | public demo site (Next.js on AWS Amplify Gen 3) that shows the live A/B feed |
 | `test/e2e`, `test/drivers` | integration and differential tests, driver compatibility matrix |
 | `evals/` | Agent Skill evals for `claude plugin eval` |
 | `skills/valkey-pg/`, `.claude-plugin/` | Agent Skill, Claude Code plugin and marketplace manifests |

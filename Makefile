@@ -1,7 +1,7 @@
 # valkey-pg PoC: Valkey read replica for PostgreSQL
 ZIGCC := zig cc -target aarch64-linux-gnu.2.34
 
-.PHONY: build dist test base base-delete validate-plugin
+.PHONY: build dist test base base-delete site-feed validate-plugin
 
 build:            ## local binary (macOS)
 	go build -o bin/valkey-pg ./cmd/valkey-pg
@@ -24,6 +24,12 @@ base:             ## demo environment: VPC, RDS primary + read replica, bench ho
 
 base-delete:      ## remove the demo environment (run `valkey-pg remove` first)
 	aws cloudformation delete-stack --stack-name $(STACK)
+
+SITE_STACK ?= valkey-pg-demo-site
+
+site-feed:        ## private bucket for the demo site's live feed, writable by the bench host only
+	aws cloudformation deploy --stack-name $(SITE_STACK) --template-file infra/site.yaml --capabilities CAPABILITY_IAM --tags project=valkey-pg \
+	  --parameter-overrides BenchRoleName=$(shell aws cloudformation describe-stack-resources --stack-name $(STACK) --logical-resource-id BenchRole --query 'StackResources[0].PhysicalResourceId' --output text)
 
 validate-plugin:  ## check the Claude Code plugin + marketplace manifests
 	claude plugin validate ./

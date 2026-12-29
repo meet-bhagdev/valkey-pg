@@ -1,0 +1,57 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  valkey-pg demo site feed. A private bucket that holds the live A/B feed
+  (site/FEED.md), and a policy that lets the bench host write that one object.
+  The Amplify site reads it server-side through its S3 integration. Nothing here
+  is public.
+
+Parameters:
+  BenchRoleName:
+    Type: String
+    Description: IAM role of the bench host that runs `valkey-pg dash --publish-s3` (the BenchRole of the base stack)
+
+Resources:
+  FeedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules: [{Id: abort-multipart, Status: Enabled, AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}}]
+      Tags: [{Key: project, Value: valkey-pg}]
+
+  FeedBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FeedBucket
+      PolicyDocument:
+        Statement:
+          - Sid: TLSOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt FeedBucket.Arn, !Sub '${FeedBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+  BenchPublish:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: valkey-pg-live-feed
+      Roles: [!Ref BenchRoleName]
+      PolicyDocument:
+        Statement:
+          - Effect: Allow   # write the one feed object, nothing else
+            Action: s3:PutObject
+            Resource: !Sub '${FeedBucket.Arn}/live/live.json'
+
+Outputs:
+  FeedBucket:
+    Value: !Ref FeedBucket

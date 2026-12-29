@@ -9,6 +9,10 @@ P=$(out PrimaryEndpoint) R=$(out ReplicaEndpoint) S=$(out DbSecretArn)
 read -r PI V < <(replica_instance)
 DUR=${DUR:-90s} WARM=${WARM:-20s} CLIENTS=${CLIENTS:-64}
 PRIMARY_ID=$(out PrimaryId)
+# The always-on demo loads the same primary and replicas, which would skew every scenario.
+if T=60 scripts/remote.sh "systemctl is-active --quiet valkey-pg-live" >/dev/null 2>&1; then
+  echo "the live demo is running on the bench host: scripts/live-demo.sh stop first, and start it again after" >&2; exit 1
+fi
 COMMON="--upstream $P:5432 --upstream-ca /opt/valkey-pg/rds-ca.pem --db shop --db-secret-arn $S --region $AWS_REGION \
  --replica $R:5432 --valkey-replica $V:5432 --status-url http://$V:9187/status \
  --cw-primary $PRIMARY_ID --cw-replica ${PRIMARY_ID%-primary}-replica --cw-valkey $NAME --cw-proxy $PI --cw-region $AWS_REGION \

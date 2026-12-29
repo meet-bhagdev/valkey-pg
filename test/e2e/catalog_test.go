@@ -83,8 +83,10 @@ func TestPublicationSafety(t *testing.T) {
 
 	// A published table loses its primary key.
 	mustExec(t, a, "ALTER TABLE s8_pk DROP CONSTRAINT s8_pk_pkey")
+	// The event trigger unpublishes the table in the DDL's own transaction,
+	// so the very next UPDATE must work, not only after the catalog loop.
 	if err := tryUpdate(a, "UPDATE s8_pk SET v = v + 1"); err != "" {
-		t.Logf("right after DROP CONSTRAINT: %s", err)
+		t.Errorf("UPDATE right after DROP CONSTRAINT failed (%s): the event trigger did not unpublish the table in the same transaction", err)
 	}
 	took := waitUpdatable(t, a, "UPDATE s8_pk SET v = v + 1", 15*time.Second)
 	t.Logf("UPDATE works again %s after the primary key was dropped", took.Round(time.Millisecond))
@@ -420,5 +422,38 @@ func TestRegression_CatalogLoopRacesMetaClose(t *testing.T) {
 		if err := cdc.Teardown(context.Background(), pgCfg(), pub); err != nil {
 			t.Logf("teardown: %v", err)
 		}
+	}
+}
+
+// Teardown of one replica keeps the event trigger that another replica of the
+// same database still relies on. (Regression: after the rename the "other
+// publications" check matched 'valkey-pg\_%', which never matches, so the
+// first teardown always dropped the shared trigger.)
+func TestRegression_TeardownKeepsSharedTrigger(t *testing.T) {
+	a := admin(t)
+	start := func(pub string) {
+		st := cdc.NewState()
+		r := &cdc.Runner{Cfg: pgCfg(), Pub: pub, St: st, Log: slog.New(&logSink{})}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		waitFor(t, 20*time.Second, "cdc ready for "+pub, st.Ready)
+		cancel()
+		<-done
+	}
+	pubA := fmt.Sprintf("valkey_pg_e2e_%s_%d", runID, pubSeq.Add(1))
+	pubB := fmt.Sprintf("valkey_pg_e2e_%s_%d", runID, pubSeq.Add(1))
+	start(pubA)
+	start(pubB)
+	t.Cleanup(func() { _ = cdc.Teardown(context.Background(), pgCfg(), pubB) })
+	if err := cdc.Teardown(context.Background(), pgCfg(), pubA); err != nil {
+		t.Fatalf("teardown %s: %v", pubA, err)
+	}
+	var n int
+	if err := a.QueryRow(context.Background(), `SELECT count(*) FROM pg_event_trigger WHERE evtname = 'valkey_pg_ddl'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("tearing down %s dropped the shared event trigger while %s still exists", pubA, pubB)
 	}
 }

@@ -376,3 +376,20 @@ func TestOldestReadAndProbePending(t *testing.T) {
 		t.Errorf("pending %v", got)
 	}
 }
+
+func TestShedLag(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	iv := 200 * time.Millisecond
+	// Within the limit, or with no limit: keep the schedule, measure the queueing.
+	if n, s := shedLag(t0, t0.Add(9*time.Second), iv, 10*time.Second); !n.Equal(t0) || s != 0 {
+		t.Errorf("within limit: %v %d", n, s)
+	}
+	if n, s := shedLag(t0, t0.Add(time.Hour), iv, 0); !n.Equal(t0) || s != 0 {
+		t.Errorf("unbounded: %v %d", n, s)
+	}
+	// Past the limit: restart from now and count the missed sends.
+	now := t0.Add(12 * time.Second)
+	if n, s := shedLag(t0, now, iv, 10*time.Second); !n.Equal(now) || s != 60 {
+		t.Errorf("past limit: %v %d, want %v 60", n, s, now)
+	}
+}

@@ -11,6 +11,10 @@ stop)
   T=60 scripts/remote.sh "systemctl stop valkey-pg-dash 2>/dev/null && echo stopped || echo 'not running'"
   pkill -f "AWS-StartPortForwardingSession" 2>/dev/null; exit 0 ;;
 start)
+  if T=60 scripts/remote.sh "systemctl is-active --quiet valkey-pg-live" >/dev/null 2>&1; then
+    echo "the always-on demo (scripts/live-demo.sh) is running: forwarding its dashboard to http://localhost:8080"
+    exec aws ssm start-session --target "$BENCH" --document-name AWS-StartPortForwardingSession --parameters portNumber=8080,localPortNumber=8080
+  fi
   RATE=${2:-300}
   P=$(out PrimaryEndpoint) R=$(out ReplicaEndpoint) S=$(out DbSecretArn)
   read -r _ V < <(replica_instance)

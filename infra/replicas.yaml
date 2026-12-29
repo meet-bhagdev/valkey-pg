@@ -1,0 +1,61 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  valkey-pg demo, extra RDS read replicas. The always-on demo offers both setups
+  300 reads/s. One db.r8g.2xlarge replica serves about 100 reads/s of that mix,
+  so the RDS side gets three replicas in total (the base stack's one plus these
+  two) to serve the same traffic as the Valkey replica. Same class, AZ, security
+  group and parameter group as the base stack's replica.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    AllowedPattern: '^[a-z][a-z0-9-]{1,40}$'
+  SourceDBInstanceIdentifier:
+    Type: String
+  DbInstanceClass:
+    Type: String
+    Default: db.r8g.2xlarge
+  DbParameterGroupName:
+    Type: String
+  DbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  AvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+
+Resources:
+  Replica2:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${NamePrefix}-replica-2'
+      SourceDBInstanceIdentifier: !Ref SourceDBInstanceIdentifier
+      DBInstanceClass: !Ref DbInstanceClass
+      DBParameterGroupName: !Ref DbParameterGroupName
+      VPCSecurityGroups: [!Ref DbSecurityGroupId]
+      AvailabilityZone: !Ref AvailabilityZone
+      PubliclyAccessible: false
+      EnablePerformanceInsights: true
+      AutoMinorVersionUpgrade: false
+      Tags: [{Key: project, Value: valkey-pg}]
+  Replica3:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${NamePrefix}-replica-3'
+      SourceDBInstanceIdentifier: !Ref SourceDBInstanceIdentifier
+      DBInstanceClass: !Ref DbInstanceClass
+      DBParameterGroupName: !Ref DbParameterGroupName
+      VPCSecurityGroups: [!Ref DbSecurityGroupId]
+      AvailabilityZone: !Ref AvailabilityZone
+      PubliclyAccessible: false
+      EnablePerformanceInsights: true
+      AutoMinorVersionUpgrade: false
+      Tags: [{Key: project, Value: valkey-pg}]
+
+Outputs:
+  Replica2Endpoint:
+    Value: !GetAtt Replica2.Endpoint.Address
+  Replica3Endpoint:
+    Value: !GetAtt Replica3.Endpoint.Address
