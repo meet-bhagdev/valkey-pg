@@ -15,11 +15,11 @@ valkey-pg sits between your application and an Amazon RDS for PostgreSQL primary
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/img/architecture-light.svg">
-    <img src="docs/img/architecture-light.svg" width="830" alt="Two panels. Today: the application sends reads to three RDS read replicas, each a full copy that replays every write from the PostgreSQL primary. With valkey-pg: the application sends reads to the valkey-pg proxy, repeated reads are answered from Valkey, a miss runs once on the primary, and the primary's change stream keeps the cache fresh.">
+    <img src="docs/img/architecture-light.svg" width="830" alt="Two panels. Today: the application sends reads to three read replicas, each of which applies every write streamed from the PostgreSQL primary, and sends writes to the primary. With valkey-pg: reads go to the valkey-pg proxy, repeated reads are answered from Valkey, misses run on the primary, the primary's change stream invalidates the cached results of changed tables, and writes still go straight to the primary.">
   </picture>
 </p>
 
-Writes go to the primary as before, directly or forwarded unchanged by valkey-pg, and are never cached. valkey-pg and Valkey run in private subnets next to the primary, and if the change stream or Valkey is unavailable, reads go to the primary.
+Writes go to the primary as before, directly or forwarded unchanged by valkey-pg, and are never cached. valkey-pg and Valkey run in private subnets that can reach the primary, and if the change stream or Valkey is unavailable, reads go to the primary. The picture is the same for any PostgreSQL with logical replication on.
 
 ## Getting started
 
