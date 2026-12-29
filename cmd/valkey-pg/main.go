@@ -7,16 +7,22 @@
 //	valkey-pg serve    ...                          the proxy + CDC process (runs on the replica host)
 //	valkey-pg bench    ...                          A/B benchmark: RDS read replica vs Valkey replica
 //	valkey-pg dash     ...                          live A/B dashboard
+//	valkey-pg version                               print the version
 package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 )
 
+// version is set at build time with -ldflags "-X main.version=v1.2.3". A
+// build without it (go build, make build) is "dev".
+var version = "dev"
+
 func main() {
 	if len(os.Args) < 2 {
-		usage()
+		usage(os.Stderr, 2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
@@ -39,11 +45,13 @@ func main() {
 		err = cmdDash(args)
 	case "dbclean":
 		err = cmdDBClean(args)
+	case "version", "--version":
+		fmt.Println("valkey-pg", version)
 	case "-h", "--help", "help":
-		usage()
+		usage(os.Stdout, 0)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", cmd)
-		usage()
+		usage(os.Stderr, 2)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -51,8 +59,9 @@ func main() {
 	}
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, `usage: valkey-pg <command> [flags]
+func usage(w io.Writer, code int) {
+	fmt.Fprintf(w, "valkey-pg %s\n\n", version)
+	fmt.Fprintln(w, `usage: valkey-pg <command> [flags]
 
   add      attach a Valkey read replica to a PostgreSQL primary (RDS, Aurora, or any with --upstream)
   status   show a Valkey replica's endpoint, hit rate and freshness
@@ -62,7 +71,8 @@ func usage() {
   load     create and fill the benchmark schemas
   bench    run the A/B benchmark
   dash     serve the live A/B dashboard on localhost
+  version  print the version
 
 run 'valkey-pg <command> -h' for flags`)
-	os.Exit(2)
+	os.Exit(code)
 }

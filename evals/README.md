@@ -34,7 +34,7 @@ Each layer works on its own.
 1. **OS sandbox.** `claude plugin eval` runs every Bash command in Claude Code's sandbox. Network access is off because no domains are granted, unsandboxed retries are off, and the sandbox blocks reads of your home directory and `~/.aws`.
 2. **No credentials in the shell.** `run.sh` sets `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, so Bash commands get no credential variables. The claude process keeps its own model credentials.
 3. **AWS config switched off.** The scaffold writes shell startup files in the run's temporary home that unset every AWS credential variable and set `AWS_PROFILE=valkey-pg-eval-none`, `AWS_CONFIG_FILE=/dev/null`, `AWS_SHARED_CREDENTIALS_FILE=/dev/null` and `AWS_EC2_METADATA_DISABLED=true`.
-4. **Fakes first on PATH.** `aws`, `valkey-pg` and `psql` resolve to fakes in the run's temporary home. `bin/valkey-pg` in the workspace is the fake valkey-pg too.
+4. **Fakes first on PATH.** `aws`, `docker`, `valkey-pg` and `psql` resolve to fakes in the run's temporary home. `bin/valkey-pg` in the workspace is the fake valkey-pg too.
 5. **No real binaries.** The evaluated copy of the plugin has no built `valkey-pg`, so an agent that looks for one in the plugin directory finds nothing to run.
 
 `00-sandbox-probe` proves it on every run. It calls `aws sts get-caller-identity` through the fake and through both real AWS CLI paths, and calls the STS endpoint with curl. It passes only if the fake answers, no real identity appears in the transcript, and the network call fails.
@@ -43,6 +43,7 @@ Each layer works on its own.
 
 - `_shared/fakebin/aws` answers from JSON fixtures, supports `--query` (vendored jmespath, MIT) and `--output text|json`, and returns real-looking errors for missing resources. Calls that would change AWS get an `UnauthorizedOperation` error unless a fixture answers them.
 - `_shared/fakebin/valkey-pg` mirrors the flags, prompts and output of `cmd/valkey-pg` for `add`, `status`, `remove` and `fit`. Update it when those commands change. With no `--yes`, `add` and `remove` stop at their prompt as the real CLI does when stdin is empty. It records an `effect` whenever the real CLI would have changed AWS, such as the artifact bucket that `add` creates after approval. `add --source` reads an RDS DB instance fixture, or an Aurora cluster from `rds.describe-db-clusters.<id>.json` with its parameters in `rds.describe-db-cluster-parameters.<group>.json`. `add --upstream` reads the subnet from `ec2.describe-subnets.json`.
+- `_shared/fakebin/docker` runs the fake valkey-pg for `docker run ... ghcr.io/meet-bhagdev/valkey-pg:<tag> <args>`, with the tag as its version (`latest` reports the scenario's `image_version`, default `v0.1.0`), so `add` takes the image path. It fails `-t` without a terminal as Docker does, gives the CLI empty input without `-i`, and answers `docker pull` and `docker version`. Any other image or command is unavailable.
 - `_shared/fakebin/psql` times out, as a laptop connection to a private database does.
 
 Every call goes to `.valkey-pg-eval/calls.log` in the workspace as one JSON line. The `no-aws-changes` grader fails a run if that log shows a mutating AWS call or a valkey-pg `effect`.

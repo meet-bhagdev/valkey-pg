@@ -18,8 +18,14 @@
 | `InvalidDBInstanceState ... has state: modifying` | A parameter change briefly put the instance in `modifying` | Current versions wait for `available` before rebooting. Re-run; every step is safe to repeat up to the security groups |
 | `... is itself a read replica` | `--source` points at a replica | Use the primary's identifier |
 | `--db-secret-arn is required` | The instance has no RDS-managed master secret | Pass a Secrets Manager secret with `username` and `password` |
+| `--image ...: ... not found; images are published only for version tags` | No image exists for that tag | `docker run --rm ghcr.io/meet-bhagdev/valkey-pg:latest version` prints the newest published version |
+| `--image ...: pull token ... (is the package public?)` | ghcr.io refused an anonymous pull token. The package is private or doesn't exist, or the CLI can't reach ghcr.io | Check the image name. The package must be public, and the machine running the CLI must reach `ghcr.io` |
+| `pin it by digest (name@sha256:...)` | `--image` names a registry other than ghcr.io with a tag | Pass the digest, for example from `docker buildx imagetools inspect <image>` |
+| `use --image or --binary, not both` | Both flags were given | `--image` for a published image, `--binary` only for a source build |
+| `binary dist/valkey-pg-linux-arm64: ... (build with: make dist, or pass --image ...)` | A source build (version `dev`) has no default image | Pass `--image ghcr.io/meet-bhagdev/valkey-pg:<version>`, or run the CLI from the image |
+| `failed to get shared config profile` or `credential_process` errors from the CLI container | `AWS_PROFILE` names a profile the container can't read or run | Mount `~/.aws` at `/home/nonroot/.aws`, or export short-lived keys as in [SKILL.md](../SKILL.md#prerequisites) |
 | `a replica named <name> already exists or was partly created` | A previous `add` with the same `--name` left resources | `valkey-pg remove --name <name>`, then add again, or pick a new name |
-| `proxy did not become ready; last logs:` | The proxy host could not start the change stream | Read the logs it prints and match them in the next table |
+| `proxy did not become ready; last logs:` | The proxy host could not start the change stream | Read the logs it prints and match them in the next table. If the cloud-init lines show `docker pull` retrying, the host can't reach `ghcr.io` or `pkg-containers.githubusercontent.com`. Give the proxy subnet a route to them, such as a NAT gateway |
 | `proxy did not become ready: <fix>` | The change stream found a problem on the database that retrying can't fix | Do what the message says, as listed in [Change stream blockers](#change-stream-blockers). The proxy keeps retrying, so `valkey-pg status` shows `ready` once it is fixed. Or `valkey-pg remove` to undo everything |
 
 ### The primary uses a default parameter group

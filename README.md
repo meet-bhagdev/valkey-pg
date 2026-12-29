@@ -7,7 +7,7 @@ A Postgres wire-protocol proxy that answers repeated SELECTs from Valkey and inv
 valkey-pg sits between your application and an Amazon RDS for PostgreSQL primary. Reads are read-through. On a miss, valkey-pg runs the query on the primary, returns the result, and stores it in Valkey on Amazon ElastiCache, so the same query is answered from Valkey next time. Writes are never cached. They go to the primary, directly or forwarded unchanged by valkey-pg, and the primary's logical replication stream then invalidates the cached results of every table a commit touched. A cached result can be up to 2 s older than the primary by default, plus the change-stream delay.
 
 > [!IMPORTANT]
-> valkey-pg is a proof of concept. It is not a supported product, an AWS service, or part of the Valkey project. It has no high availability (one proxy host, one cache node), it is tested only on RDS for PostgreSQL 18.7, and it rejects Aurora. There are no release binaries yet. Try it on a non-production copy first.
+> valkey-pg is a proof of concept. It is not a supported product, an AWS service, or part of the Valkey project. It has no high availability (one proxy host, one cache node), it is tested only on RDS for PostgreSQL 18.7, and it rejects Aurora. The image is published to GHCR only when a version tag is pushed. Try it on a non-production copy first.
 
 ## Architecture
 
@@ -29,9 +29,9 @@ valkey-pg goes in front of an RDS for PostgreSQL database you already run. Your 
 
 - RDS for PostgreSQL 14 or later with a custom DB parameter group (only 18.7 is tested, and Aurora is not supported)
 - a Secrets Manager secret, or the RDS-managed master secret, for a role with `rds_replication` and `rds_superuser` (the master user has both)
-- egress from the DB subnets to S3, Secrets Manager, SSM and `truststore.pki.rds.amazonaws.com`, which the proxy host needs at boot
+- egress from the DB subnets to S3, Secrets Manager, SSM, `truststore.pki.rds.amazonaws.com`, `ghcr.io` and `pkg-containers.githubusercontent.com`, which the proxy host needs at boot
 - AWS credentials with the [operator policy](skills/valkey-pg/reference/operator-iam-policy.json)
-- Go 1.27.5+ and [zig](https://ziglang.org), because there are no release binaries yet
+- Docker on the machine you run the CLI from
 
 The full list is in [docs/getting-started.md](docs/getting-started.md#prerequisites).
 
@@ -59,19 +59,37 @@ For other agents, copy `skills/valkey-pg/` into the agent's skills directory.
 
 ### By hand with the CLI
 
-Clone and build, then run the rest from the repo root.
+The CLI runs from the image, so there is nothing to build or install besides Docker.
 
 ```bash
-git clone https://github.com/meet-bhagdev/valkey-pg.git && cd valkey-pg
-make build dist                                       # bin/valkey-pg, and dist/valkey-pg-linux-arm64 for the proxy host
-bin/valkey-pg add --source <rds-instance-id> --db <database>
-bin/valkey-pg status --name <rds-instance-id>-valkey
+alias valkey-pg='docker run --rm -it -v ~/.aws:/home/nonroot/.aws:ro -e AWS_PROFILE -e AWS_REGION ghcr.io/meet-bhagdev/valkey-pg:<version>'
+valkey-pg add --source <rds-instance-id> --db <database>
+valkey-pg status --name <rds-instance-id>-valkey
 ```
+
+Replace `<version>` with a release tag such as `v0.1.0`. Images exist only for version tags that have been pushed, and the [package page](https://github.com/meet-bhagdev/valkey-pg/pkgs/container/valkey-pg) lists them. `-it` keeps the approval prompts interactive, and the `~/.aws` mount is read-only. A profile whose `credential_process` helper lives outside the container can't sign in from inside it. Export short-lived keys first with `eval "$(aws configure export-credentials --format env)"`, then pass `-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION` in place of the mount and `-e AWS_PROFILE`. Do the same on Linux when your credential files are mode 600, because the image runs as uid 65532.
 
 > [!WARNING]
 > If `rds.logical_replication` is off, `add` reboots the primary to turn it on (1 min 21 s in our run), and only after asking. `--yes` alone never reboots. It also needs `--allow-reboot`.
 
-`add` lists every resource and asks before creating anything. The first run took 12 min 19 s including that reboot, and a run on a primary that already had logical replication on took 10 min 24 s, mostly ElastiCache creation. Point the read connection string at the printed endpoint with `sslmode=require` and the usual password. `bin/valkey-pg remove --name <name>` deletes what `add` created except the artifact bucket, and leaves `rds.logical_replication` on.
+`add` lists every resource and asks before creating anything. The proxy host runs the same image, pinned to the digest that `<version>` points to, and that digest is in the list you approve. The first run took 12 min 19 s including that reboot, and a run on a primary that already had logical replication on took 10 min 24 s, mostly ElastiCache creation. Point the read connection string at the printed endpoint with `sslmode=require` and the usual password. `valkey-pg remove --name <name>` deletes what `add` created and leaves `rds.logical_replication` on.
+
+### The proxy alone, next to any PostgreSQL
+
+`serve` runs the proxy without AWS. It needs `wal_level=logical` and a role with `REPLICATION` and `CREATE` on the database. Keep it on a private Docker network, and publish its port only to 127.0.0.1.
+
+```bash
+read -rs VALKEY_PG_DB_PASSWORD && export VALKEY_PG_DB_PASSWORD   # the role's password, kept out of history
+docker network create valkey-pg
+docker run -d --name valkey --network valkey-pg valkey/valkey:9
+docker run -d --name valkey-pg --network valkey-pg -p 127.0.0.1:6432:5432 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges -e VALKEY_PG_DB_PASSWORD \
+  ghcr.io/meet-bhagdev/valkey-pg:<version> serve --listen 0.0.0.0:5432 \
+  --upstream <host>:5432 --upstream-ca system --db <database> --db-user <user> --valkey valkey:6379
+psql "host=127.0.0.1 port=6432 dbname=<database> user=<user> sslmode=require"
+```
+
+`--upstream-ca system` trusts public CAs. For a private CA, mount its bundle read-only and pass its path. [test/image/smoke.sh](test/image/smoke.sh) runs this against a `postgres:18` container on a private network.
 
 ## At a glance
 

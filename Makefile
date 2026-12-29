@@ -1,7 +1,7 @@
 # valkey-pg PoC: Valkey read replica for PostgreSQL
 ZIGCC := zig cc -target aarch64-linux-gnu.2.34
 
-.PHONY: build dist test base base-delete site-feed validate-plugin
+.PHONY: build dist test image base base-delete site-feed validate-plugin
 
 build:            ## local binary (macOS)
 	go build -o bin/valkey-pg ./cmd/valkey-pg
@@ -11,6 +11,9 @@ dist:             ## linux/arm64 binary for the proxy and bench hosts (cgo for l
 
 test:
 	go vet ./... && go test ./...
+
+image:            ## the valkey-pg image for this machine's platform (version dev)
+	docker build -t valkey-pg:dev .
 
 STACK ?= valkey-pg-demo
 NAME_PREFIX ?= valkey-pg-demo

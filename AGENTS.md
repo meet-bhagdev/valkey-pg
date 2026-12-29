@@ -10,7 +10,7 @@ valkey-pg is a Postgres wire-protocol proxy that answers repeated SELECTs from V
 
 | Path | Contents |
 |---|---|
-| `cmd/valkey-pg` | CLI: `add`, `status`, `remove` (AWS provisioning), `serve` (proxy), `fit`, `load`, `bench`, `dash`, `dbclean`; `dash.html` is embedded |
+| `cmd/valkey-pg` | CLI: `add`, `status`, `remove` (AWS provisioning), `serve` (proxy), `fit`, `load`, `bench`, `dash`, `dbclean`, `version`; `dash.html` is embedded |
 | `internal/proxy` | sessions, startup/auth, simple and extended protocol, hit/miss/fill, coalescing, read-your-writes |
 | `internal/cdc` | pgoutput consumer, generations and staleness windows, table catalog, publication management |
 | `internal/analyze` | libpg_query-based classification: cacheable or not, tables read, write/SET side effects |
@@ -20,17 +20,23 @@ valkey-pg is a Postgres wire-protocol proxy that answers repeated SELECTs from V
 | `internal/metrics` | counters and latency histograms |
 | `infra/base.yaml`, `infra/site.yaml` | demo environment, live feed bucket (CloudFormation) |
 | `scripts/` | demo-environment helpers over SSM; all source `scripts/lib.sh`. `live-demo.sh` runs the always-on demo service |
+| `Dockerfile`, `test/image/` | the published image (CLI and proxy) and its smoke test |
 | `site/` | public demo site on Amplify Gen 3. Its only input is the feed in `site/FEED.md`, which must never carry hostnames, IDs or error text |
 
 ## Build and test
 
-The build needs Go 1.27.5 or later, as set in `go.mod`.
+Users run the image `ghcr.io/meet-bhagdev/valkey-pg` and build nothing. Building from source needs Go 1.27.5 or later, as set in `go.mod`, a C compiler for cgo, and zig for `make dist`.
 
 ```bash
 make build      # bin/valkey-pg for this machine (cgo: libpg_query compiles on first build, ~1 min)
-make dist       # dist/valkey-pg-linux-arm64 for the proxy and bench hosts (needs zig)
+make dist       # dist/valkey-pg-linux-arm64 for `add --binary` and the bench host (needs zig)
 make test       # go vet + go test
+make image      # the image for this machine's platform, tagged valkey-pg:dev
 ```
+
+A source build reports version `dev`, so `bin/valkey-pg add` uploads `dist/valkey-pg-linux-arm64` instead of pinning an image. Pass `--image ghcr.io/meet-bhagdev/valkey-pg:<version>` to test the image path from a source build. `test/image/smoke.sh <image> [<version>]` runs the CI smoke test against any local image.
+
+Images are published only from a `v*` tag. [image.yml](.github/workflows/image.yml) builds linux/amd64 and linux/arm64 natively, smoke-tests both, pushes them by digest, joins them in one index tagged with the version (and `latest` when the tag has no hyphen), and signs the index with cosign keyless. Pull requests and pushes to main build and test without pushing. GHCR makes a new package private, so after the first tag set `valkey-pg` to public once in the package settings. Until then the anonymous digest lookup in `add` and the pull on the proxy host get HTTP 403.
 
 End-to-end tests run against a local Postgres and Valkey bound to 127.0.0.1. These commands set them up on macOS with Homebrew.
 

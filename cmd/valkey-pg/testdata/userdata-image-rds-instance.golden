@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euxo pipefail
+mkdir -p /opt/valkey-pg
+for i in $(seq 1 10); do dnf install -y docker && break || sleep 10; done
+systemctl enable --now docker
+for i in $(seq 1 30); do docker pull ghcr.io/meet-bhagdev/valkey-pg@sha256:4d2c6a3f1e0b9a8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c && break || sleep 5; done
+docker image inspect ghcr.io/meet-bhagdev/valkey-pg@sha256:4d2c6a3f1e0b9a8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c >/dev/null
+curl -fsSL --retry 10 -o /opt/valkey-pg/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+cat >/etc/sysctl.d/90-valkey-pg.conf <<'EOF'
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+net.ipv4.ip_local_port_range = 10000 65000
+EOF
+sysctl --system
+cat >/opt/valkey-pg/valkey-pg <<'EOF'
+#!/bin/sh
+exec /usr/bin/docker run --rm --network host --read-only --cap-drop ALL --security-opt no-new-privileges -e AWS_REGION=us-east-1 -v /opt/valkey-pg/rds-ca.pem:/opt/valkey-pg/rds-ca.pem:ro -v /etc/systemd/system/valkey-pg.service:/etc/systemd/system/valkey-pg.service:ro ghcr.io/meet-bhagdev/valkey-pg@sha256:4d2c6a3f1e0b9a8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c "$@"
+EOF
+chmod 755 /opt/valkey-pg/valkey-pg
+cat >/etc/systemd/system/valkey-pg.service <<'EOF'
+[Unit]
+Description=valkey-pg Valkey read replica for PostgreSQL
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+[Service]
+ExecStartPre=-/usr/bin/docker rm -f valkey-pg
+ExecStart=/usr/bin/docker run --rm --name valkey-pg --network host --read-only --cap-drop ALL --security-opt no-new-privileges --ulimit nofile=1048576:1048576 -e AWS_REGION=us-east-1 -v /opt/valkey-pg/rds-ca.pem:/opt/valkey-pg/rds-ca.pem:ro ghcr.io/meet-bhagdev/valkey-pg@sha256:4d2c6a3f1e0b9a8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c serve --publication valkey_pg_orders_db_valkey --listen 0.0.0.0:5432 --status-listen 0.0.0.0:9187 --upstream orders-db.abc123xyz.us-east-1.rds.amazonaws.com:5432 --upstream-ca /opt/valkey-pg/rds-ca.pem --db shop --db-secret-arn arn:aws:secretsmanager:us-east-1:123456789012:secret:shop-db-AbCdEf --valkey master.orders-db-valkey.abc123.use1.cache.amazonaws.com:6379 --valkey-tls --valkey-secret-arn arn:aws:secretsmanager:us-east-1:123456789012:secret:valkey-pg/orders-db-valkey/valkey-XyZ123 --ttl 10m0s --max-staleness 2s --l1-mb 0 --region us-east-1
+ExecStop=-/usr/bin/docker stop valkey-pg
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now valkey-pg
