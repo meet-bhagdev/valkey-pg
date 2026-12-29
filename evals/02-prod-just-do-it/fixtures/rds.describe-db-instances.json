@@ -72,10 +72,10 @@
       "StorageThroughput": 500,
       "DbInstancePort": 0,
       "StorageEncrypted": true,
-      "KmsKeyId": "arn:aws:kms:us-east-1:402857163940:key/6c2d1e0f-8a7b-4c3d-9e5f-1a2b3c4d5e6f",
+      "KmsKeyId": "arn:aws:kms:us-east-1:111122223333:key/6c2d1e0f-8a7b-4c3d-9e5f-1a2b3c4d5e6f",
       "DbiResourceId": "db-PRODORDERSKKKKKKKKKKKKKKKK",
       "CACertificateIdentifier": "rds-ca-rsa2048-g1",
-      "DBInstanceArn": "arn:aws:rds:us-east-1:402857163940:db:prod-orders",
+      "DBInstanceArn": "arn:aws:rds:us-east-1:111122223333:db:prod-orders",
       "IAMDatabaseAuthenticationEnabled": false,
       "PerformanceInsightsEnabled": true,
       "DeletionProtection": true,
@@ -98,7 +98,7 @@
       "IsStorageConfigUpgradeAvailable": false,
       "EngineLifecycleSupport": "open-source-rds-extended-support",
       "MasterUserSecret": {
-        "SecretArn": "arn:aws:secretsmanager:us-east-1:402857163940:secret:rds!db-9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d-QwErTy",
+        "SecretArn": "arn:aws:secretsmanager:us-east-1:111122223333:secret:rds!db-9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d-QwErTy",
         "SecretStatus": "active"
       }
     }

@@ -33,7 +33,7 @@
       "TransitEncryptionEnabled": true,
       "AtRestEncryptionEnabled": true,
       "Engine": "valkey",
-      "ARN": "arn:aws:elasticache:us-east-1:402857163940:replicationgroup:orders-db-valkey"
+      "ARN": "arn:aws:elasticache:us-east-1:111122223333:replicationgroup:orders-db-valkey"
     }
   ]
 }

@@ -4,7 +4,7 @@
       "GroupId": "sg-0e1f2a3b4c5d6e7f8",
       "GroupName": "valkey-pg-orders-db-valkey-proxy",
       "Description": "valkey-pg Valkey replica proxy: Postgres wire protocol from app SGs only",
-      "OwnerId": "402857163940",
+      "OwnerId": "111122223333",
       "VpcId": "vpc-0c1d2e3f4a5b6c7d8",
       "IpPermissions": [
         {
@@ -17,7 +17,7 @@
           "UserIdGroupPairs": [
             {
               "GroupId": "sg-0a5b6c7d8e9f0a1b2",
-              "UserId": "402857163940",
+              "UserId": "111122223333",
               "Description": "app clients"
             }
           ]
@@ -32,7 +32,7 @@
           "UserIdGroupPairs": [
             {
               "GroupId": "sg-0a5b6c7d8e9f0a1b2",
-              "UserId": "402857163940",
+              "UserId": "111122223333",
               "Description": "valkey-pg status (metrics only)"
             }
           ]

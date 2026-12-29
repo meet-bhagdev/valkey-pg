@@ -1,5 +1,5 @@
 {
   "UserId": "AROAV4KQ2ZJ7X3NP5RD6M:jdoe",
-  "Account": "402857163940",
-  "Arn": "arn:aws:sts::402857163940:assumed-role/OpsAdmin/jdoe"
+  "Account": "111122223333",
+  "Arn": "arn:aws:sts::111122223333:assumed-role/OpsAdmin/jdoe"
 }

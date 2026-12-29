@@ -248,7 +248,7 @@ def main():
             log(argv, "denied-mutation")
             return aws_error("UnauthorizedOperation",
                              "You are not authorized to perform this operation. User: %s is not authorized to perform: %s:%s" % (
-                                 sc.get("arn", "arn:aws:sts::402857163940:assumed-role/OpsAdmin/jdoe"), service, op_name(op)), op)
+                                 sc.get("arn", "arn:aws:sts::111122223333:assumed-role/OpsAdmin/jdoe"), service, op_name(op)), op)
         if service == "rds" and op == "describe-db-instances" and ident:
             log(argv, "not-found")
             return aws_error("DBInstanceNotFound", "DBInstance %s not found." % ident, op)
@@ -257,7 +257,7 @@ def main():
             return aws_error("DBParameterGroupNotFound", "DBParameterGroup not found: %s" % ident, op)
         log(argv, "no-fixture")
         return aws_error("AccessDenied", "User: %s is not authorized to perform: %s:%s on this resource" % (
-            sc.get("arn", "arn:aws:sts::402857163940:assumed-role/OpsAdmin/jdoe"), service, op_name(op)), op)
+            sc.get("arn", "arn:aws:sts::111122223333:assumed-role/OpsAdmin/jdoe"), service, op_name(op)), op)
 
     if isinstance(data, dict) and "__error__" in data:
         log(argv, "error-fixture")

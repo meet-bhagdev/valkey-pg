@@ -29,7 +29,7 @@ sys.stdout.reconfigure(line_buffering=True)
 
 SC = scenario()
 REGION = SC.get("region", "us-east-1")
-ACCOUNT = SC.get("account", "402857163940")
+ACCOUNT = SC.get("account", "111122223333")
 
 
 def log(argv, outcome, effect=None):

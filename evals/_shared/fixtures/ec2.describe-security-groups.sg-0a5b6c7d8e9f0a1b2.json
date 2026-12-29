@@ -4,7 +4,7 @@
       "GroupId": "sg-0a5b6c7d8e9f0a1b2",
       "GroupName": "storefront-app",
       "Description": "storefront app servers",
-      "OwnerId": "402857163940",
+      "OwnerId": "111122223333",
       "VpcId": "vpc-0c1d2e3f4a5b6c7d8",
       "IpPermissions": [],
       "IpPermissionsEgress": [
@@ -26,7 +26,7 @@
           "Value": "storefront-app"
         }
       ],
-      "SecurityGroupArn": "arn:aws:ec2:us-east-1:402857163940:security-group/sg-0a5b6c7d8e9f0a1b2"
+      "SecurityGroupArn": "arn:aws:ec2:us-east-1:111122223333:security-group/sg-0a5b6c7d8e9f0a1b2"
     }
   ]
 }
