@@ -270,7 +270,7 @@ func cmdAdd(args []string) error {
 	} else {
 		st.ok(t, fmt.Sprintf("proxy %s (from %s), valkey %s, primary not changed", proxySG, strings.Join(clients, ","), valkeySG))
 		fmt.Printf("\n      Allow TCP %d to %s from security group %s if the primary is in this VPC\n", dbPort, src.host, proxySG)
-		fmt.Printf("      or a peered one, or from the NAT address of %s if it is outside AWS.\n", src.proxySubnet)
+		fmt.Printf("      or a peered one, or from the NAT address of %s if it has a public endpoint.\n", src.proxySubnet)
 		fmt.Printf("      Step 8 waits for that, so do it now.\n\n")
 	}
 
