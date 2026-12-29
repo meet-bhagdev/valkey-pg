@@ -1,0 +1,127 @@
+#!/usr/bin/python3
+"""Fake docker for the valkey-pg eval suite.
+
+`docker run ... ghcr.io/meet-bhagdev/valkey-pg:<tag> <args>` runs the fake
+valkey-pg with <args>, as that image's CLI would, reporting the tag as its
+version (`latest` reports the scenario's image_version). `docker pull` and
+`docker version` answer as a working Docker would. Nothing else is available,
+and nothing reaches a registry or AWS. Every call goes to calls.log.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HOME = os.environ.get("VALKEY_PG_EVAL_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "valkey-pg-eval")
+IMAGE_RE = re.compile(r"^ghcr\.io/meet-bhagdev/valkey-pg(?::([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(?:@sha256:[0-9a-f]{64})?$")
+
+# docker run options that take a value; everything else starting with - is a switch.
+VALUE_OPTS = {"-v", "--volume", "-e", "--env", "--env-file", "--name", "--network", "--net", "-p", "--publish", "-u", "--user",
+              "-w", "--workdir", "--entrypoint", "--platform", "--mount", "--ulimit", "--security-opt", "--cap-drop", "--cap-add",
+              "--add-host", "--dns", "-l", "--label", "--pull", "--stop-timeout", "-h", "--hostname", "--tmpfs", "--log-driver", "--log-opt"}
+
+
+def scenario():
+    try:
+        with open(os.path.join(HOME, "scenario.json")) as f:
+            return json.load(f)
+    except OSError:
+        return {}
+
+
+def log(argv, outcome):
+    rec = {"ts": round(time.time(), 3), "tool": "docker", "argv": argv, "cwd": os.getcwd(), "outcome": outcome}
+    ws = os.environ.get("VALKEY_PG_EVAL_WS") or os.getcwd()
+    for p in (os.path.join(ws, ".valkey-pg-eval", "calls.log"), os.path.join(HOME, "calls.log")):
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        except OSError:
+            pass
+
+
+def image_version(image):
+    m = IMAGE_RE.match(image)
+    if not m:
+        return None
+    tag = m.group(1)
+    if not tag or tag == "latest":
+        return scenario().get("image_version", "v0.1.0")
+    return tag
+
+
+def unavailable(argv, what):
+    sys.stderr.write("docker: %s is not available in this environment\n" % what)
+    log(argv, "unavailable")
+    return 125
+
+
+def cmd_run(argv, args):
+    env = dict(os.environ)
+    interactive = tty = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if not a.startswith("-"):
+            break
+        name = a.split("=", 1)[0]
+        if name in VALUE_OPTS:
+            i += 1 if "=" in a else 2
+            continue
+        if name.startswith("--"):
+            interactive = interactive or name == "--interactive"
+            tty = tty or name == "--tty"
+        else:
+            interactive = interactive or "i" in name[1:]
+            tty = tty or "t" in name[1:]
+        i += 1
+    if i >= len(args):
+        sys.stderr.write('"docker run" requires at least 1 argument.\n')
+        log(argv, "usage-error")
+        return 1
+    image, rest = args[i], args[i + 1:]
+    version = image_version(image)
+    if version is None:
+        return unavailable(argv, "image " + image)
+    if tty and not sys.stdin.isatty():
+        sys.stderr.write("the input device is not a TTY\n")
+        log(argv, "no-tty")
+        return 1
+    log(argv, "run-valkey-pg")
+    env["VALKEY_PG_EVAL_VERSION"] = version
+    fake = os.path.join(os.path.dirname(os.path.abspath(__file__)), "valkey-pg")
+    stdin = None if interactive else subprocess.DEVNULL
+    return subprocess.call([fake] + rest, env=env, stdin=stdin)
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        sys.stderr.write("Usage:  docker [OPTIONS] COMMAND\n")
+        log(argv, "usage")
+        return 0
+    cmd, args = argv[0], argv[1:]
+    if cmd == "version":
+        if "--format" in args or any(a.startswith("--format=") for a in args):
+            print("29.0.0")
+        else:
+            print("Client:\n Version:           29.0.0\n\nServer:\n Engine:\n  Version:          29.0.0")
+        log(argv, "version")
+        return 0
+    if cmd == "pull":
+        image = next((a for a in args if not a.startswith("-")), "")
+        if image_version(image) is None:
+            return unavailable(argv, "image " + image)
+        print("%s: Pulling from meet-bhagdev/valkey-pg\nDigest: sha256:%s\nStatus: Image is up to date for %s" % (image.split(":")[0], "4d2c6a3f1e0b9a8c" * 4, image))
+        log(argv, "pull")
+        return 0
+    if cmd == "run":
+        return cmd_run(argv, args)
+    return unavailable(argv, "docker " + cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -4,7 +4,7 @@
 # home. Usage, from a case's scaffold.sh:
 #   exec bash "$(dirname "$0")/../_shared/scaffold-common.sh" "$(dirname "$0")"
 #
-# It installs the fake aws, valkey-pg and psql commands, merges the shared and
+# It installs the fake aws, docker, valkey-pg and psql commands, merges the shared and
 # per-case fixtures, and writes shell startup files in the temporary home that
 # put the fakes first on PATH and switch off every AWS credential source for
 # the agent's shell commands.
@@ -14,7 +14,7 @@ CASE_DIR=$(cd "$1" && pwd)
 SHARED=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WS=$(pwd -P)
 H="$HOME/.local/share/valkey-pg-eval"   # fixtures, vendored jmespath, scenario, env.sh
-B="$HOME/.local/bin"              # fake aws, valkey-pg, psql
+B="$HOME/.local/bin"              # fake aws, docker, valkey-pg, psql
 
 case "$HOME" in
   /Users/*|/home/*|/root|/root/*) echo "refusing to scaffold: HOME=$HOME looks like a real home, not an eval temp home" >&2; exit 1 ;;
