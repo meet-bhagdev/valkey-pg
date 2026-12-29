@@ -1,0 +1,17 @@
+flowchart LR
+    app["fa:fa-laptop-code Your application"]
+    subgraph subnets["Private subnets with no public IP"]
+        subgraph host["valkey-pg proxy host"]
+            proxy["fa:fa-server Proxy"]
+            cdc["fa:fa-stream Change stream worker<br/>per-table generations"]
+        end
+        valkey[("fa:fa-bolt ElastiCache for Valkey")]
+    end
+    pg[("fa:fa-database PostgreSQL primary<br/><small>RDS, Aurora or self-managed</small>")]
+
+    app -- "reads over TLS" --> proxy
+    proxy <-- "hit answered here, miss fills" --> valkey
+    proxy -- "miss runs on the primary" --> pg
+    pg -- "logical replication stream" --> cdc
+    cdc -- "commit bumps the table's generation" --> proxy
+    app -. "writes may go direct" .-> pg

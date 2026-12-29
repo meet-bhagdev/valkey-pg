@@ -1,0 +1,16 @@
+architecture-beta
+    service app(internet)[Your application]
+
+    group subnets(cloud)[Private subnets]
+    group host(server)[valkey-pg proxy host] in subnets
+    service proxy(server)[Proxy] in host
+    service cdc(disk)[Change stream worker] in host
+    service valkey(database)[ElastiCache for Valkey] in subnets
+
+    service pg(database)[PostgreSQL primary]
+
+    app:R -[reads over TLS]-> L:proxy
+    valkey:B <-[hit or fill]-> T:proxy
+    proxy:R -[miss runs on the primary]-> L:pg
+    pg:B -[logical replication]-> R:cdc
+    cdc:T -[generation bumps]-> B:proxy
