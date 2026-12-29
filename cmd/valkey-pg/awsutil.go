@@ -33,12 +33,7 @@ func createProxyRole(ctx context.Context, c *clients, roleName, replica string, 
 	if _, err := c.iam.AttachRolePolicy(ctx, &iam.AttachRolePolicyInput{RoleName: aws.String(roleName), PolicyArn: aws.String("arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore")}); err != nil {
 		return err
 	}
-	pol := map[string]any{"Version": "2012-10-17", "Statement": []any{
-		map[string]any{"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secretARNs},
-		map[string]any{"Effect": "Allow", "Action": "s3:GetObject", "Resource": fmt.Sprintf("arn:aws:s3:::%s/valkey-pg/%s/*", bucket, replica),
-			"Condition": map[string]any{"StringEquals": map[string]any{"s3:ResourceAccount": account}}},
-	}}
-	b, _ := json.Marshal(pol)
+	b, _ := json.Marshal(proxyPolicy(replica, secretARNs, bucket, account))
 	if _, err := c.iam.PutRolePolicy(ctx, &iam.PutRolePolicyInput{RoleName: aws.String(roleName), PolicyName: aws.String("valkey-pg-proxy"), PolicyDocument: aws.String(string(b))}); err != nil {
 		return err
 	}
@@ -47,6 +42,18 @@ func createProxyRole(ctx context.Context, c *clients, roleName, replica string, 
 	}
 	_, err := c.iam.AddRoleToInstanceProfile(ctx, &iam.AddRoleToInstanceProfileInput{InstanceProfileName: aws.String(roleName), RoleName: aws.String(roleName)})
 	return err
+}
+
+// proxyPolicy lets the proxy host read its two secrets and, when add uploaded
+// a binary or a CA bundle, its own prefix in the artifact bucket. With --image
+// and no bundle there is no bucket and no S3 access.
+func proxyPolicy(replica string, secretARNs []string, bucket, account string) map[string]any {
+	st := []any{map[string]any{"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secretARNs}}
+	if bucket != "" {
+		st = append(st, map[string]any{"Effect": "Allow", "Action": "s3:GetObject", "Resource": fmt.Sprintf("arn:aws:s3:::%s/valkey-pg/%s/*", bucket, replica),
+			"Condition": map[string]any{"StringEquals": map[string]any{"s3:ResourceAccount": account}}})
+	}
+	return map[string]any{"Version": "2012-10-17", "Statement": st}
 }
 
 func deleteProxyRole(ctx context.Context, c *clients, roleName string) {
@@ -111,18 +118,7 @@ func cmdDBClean(args []string) error {
 		if err != nil {
 			return err
 		}
-		for _, line := range strings.Split(string(b), "\n") {
-			if !strings.HasPrefix(line, "ExecStart=") {
-				continue
-			}
-			fields := strings.Fields(strings.TrimPrefix(line, "ExecStart="))
-			want := map[string]*string{"--upstream": f.upstream, "--upstream-ca": f.ca, "--db": f.db, "--db-secret-arn": f.secret, "--region": f.region, "--publication": pub}
-			for i := 0; i+1 < len(fields); i++ {
-				if p, ok := want[fields[i]]; ok {
-					*p = fields[i+1]
-				}
-			}
-		}
+		unitFlags(string(b), map[string]*string{"--upstream": f.upstream, "--upstream-ca": f.ca, "--db": f.db, "--db-secret-arn": f.secret, "--region": f.region, "--publication": pub})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -135,6 +131,22 @@ func cmdDBClean(args []string) error {
 	}
 	fmt.Println("primary cleaned: publication, event trigger, valkey-pg schema, stray slots")
 	return nil
+}
+
+// unitFlags sets want from the serve flags on the ExecStart line of a unit
+// that add wrote, whether it runs the binary or docker run with the image.
+func unitFlags(unit string, want map[string]*string) {
+	for _, line := range strings.Split(unit, "\n") {
+		if !strings.HasPrefix(line, "ExecStart=") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "ExecStart="))
+		for i := 0; i+1 < len(fields); i++ {
+			if p, ok := want[fields[i]]; ok {
+				*p = fields[i+1]
+			}
+		}
+	}
 }
 
 // ensureArtifactBucket returns a private bucket for the proxy binary, creating

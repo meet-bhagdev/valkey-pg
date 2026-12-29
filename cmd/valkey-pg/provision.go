@@ -132,8 +132,9 @@ func cmdAdd(args []string) error {
 	fs.StringVar(&o.vkVersion, "valkey-version", "", "Valkey engine version (default: latest)")
 	fs.StringVar(&o.proxyType, "proxy-instance-type", "c8g.2xlarge", "EC2 instance type for the proxy")
 	fs.StringVar(&o.clientSGs, "client-sg", "", "comma-separated security groups allowed to connect (default: whoever can reach the primary on its port; with --upstream, whoever can reach --source-sg)")
-	fs.StringVar(&o.bucket, "artifact-bucket", "", "S3 bucket for the valkey-pg binary (default: a private valkey-pg-artifacts-<account>-<region> bucket, created if missing)")
-	fs.StringVar(&o.binary, "binary", "dist/valkey-pg-linux-arm64", "linux/arm64 valkey-pg binary to deploy")
+	fs.StringVar(&o.image, "image", defaultImage(), "container image the proxy host runs, pinned to its digest before anything is created (default: this release's image; a build from source uploads --binary instead)")
+	fs.StringVar(&o.bucket, "artifact-bucket", "", "S3 bucket for --binary or an --upstream-ca file (default: a private valkey-pg-artifacts-<account>-<region> bucket, created if missing)")
+	fs.StringVar(&o.binary, "binary", "dist/valkey-pg-linux-arm64", "linux/arm64 valkey-pg binary to upload and run instead of --image (for a build from source)")
 	fs.StringVar(&o.subnetID, "subnet-id", "", "with --upstream: private subnet for the proxy host and Valkey, with a route to the primary")
 	fs.StringVar(&o.sourceSG, "source-sg", "", "with --upstream: the primary's security group, which gets one ingress rule from the proxy (default: you allow the proxy yourself)")
 	fs.StringVar(&o.upstreamCA, "upstream-ca", "", "with --upstream: PEM file with the CA that signed the primary's certificate, or system for the host's public roots (default system)")
@@ -144,6 +145,10 @@ func cmdAdd(args []string) error {
 	fs.BoolVar(&o.allowReboot, "allow-reboot", false, "with --yes: allow setting rds.logical_replication and rebooting the primary (the writer, on Aurora) without a prompt; --upstream never reboots")
 	fs.StringVar(&o.region, "region", os.Getenv("AWS_REGION"), "AWS region")
 	_ = fs.Parse(args)
+	fs.Visit(func(f *flag.Flag) {
+		o.imageSet = o.imageSet || f.Name == "image"
+		o.binarySet = o.binarySet || f.Name == "binary"
+	})
 	if err := o.validate(); err != nil {
 		return err
 	}
@@ -156,8 +161,12 @@ func cmdAdd(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(o.binary); err != nil {
-		return fmt.Errorf("binary %s: %w (build with: make dist)", o.binary, err)
+	if o.image != "" {
+		if o.pinned, err = resolveImage(ctx, ghcr, o.image); err != nil {
+			return err
+		}
+	} else if _, err := os.Stat(o.binary); err != nil {
+		return fmt.Errorf("binary %s: %w (build with: make dist, or pass --image %s:<version>)", o.binary, err, imageRepo)
 	}
 
 	if o.upstream != "" {
@@ -196,7 +205,9 @@ func cmdAdd(args []string) error {
 	}
 
 	// Nothing billable exists yet: list what will be created and ask.
-	autoBucket := o.bucket == ""
+	// A bucket carries --binary or an --upstream-ca file. The image needs none.
+	needBucket := o.pinned == "" || o.caPEM != nil
+	autoBucket := needBucket && o.bucket == ""
 	bucketLine := o.bucket
 	if autoBucket {
 		o.bucket = artifactBucketName(account, c.region) // created at step 6, after approval
@@ -205,7 +216,14 @@ func cmdAdd(args []string) error {
 	fmt.Printf("\n      This creates, tagged valkey-pg-replica=%s:\n", o.name)
 	fmt.Printf("        - ElastiCache for Valkey %s, one node, TLS + AUTH, in %s\n", o.nodeType, src.az)
 	fmt.Printf("        - EC2 %s proxy host (no public IP), two security groups, an IAM role\n", o.proxyType)
-	fmt.Printf("        - Secrets Manager secret valkey-pg/%s/valkey, S3 bucket %s\n", o.name, bucketLine)
+	if needBucket {
+		fmt.Printf("        - Secrets Manager secret valkey-pg/%s/valkey, S3 bucket %s\n", o.name, bucketLine)
+	} else {
+		fmt.Printf("        - Secrets Manager secret valkey-pg/%s/valkey\n", o.name)
+	}
+	if o.pinned != "" {
+		fmt.Printf("        - the proxy host runs image %s (%s)\n", o.pinned, o.image)
+	}
 	switch {
 	case src.kind != kindUpstream:
 		fmt.Printf("        - on %s: one security-group rule, publication %s, event trigger valkey_pg_ddl, schema valkey_pg\n\n", src.id, publicationName(o.name))
@@ -343,33 +361,47 @@ func cmdAdd(args []string) error {
 	}
 	st.ok(t, fmt.Sprintf("valkey %s %s", o.vkVersion, o.nodeType))
 	t = st.begin("Created IAM role for the proxy")
-	st.ok(t, roleName+" (SSM, read 2 secrets, read binary)")
+	switch {
+	case o.pinned == "":
+		st.ok(t, roleName+" (SSM, read 2 secrets, read binary)")
+	case needBucket:
+		st.ok(t, roleName+" (SSM, read 2 secrets, read CA bundle)")
+	default:
+		st.ok(t, roleName+" (SSM, read 2 secrets)")
+	}
 
-	// 6. Binary
+	// 6. Binary, or the pinned image (plus an --upstream-ca file)
 	if autoBucket {
 		if _, err = ensureArtifactBucket(ctx, c, account); err != nil {
 			return fmt.Errorf("artifact bucket: %w", err)
 		}
 	}
-	t = st.begin("Uploading valkey-pg binary")
-	key := "valkey-pg/" + o.name + "/valkey-pg"
-	bin, err := os.ReadFile(o.binary)
-	if err != nil {
-		return err
-	}
-	binSHA, err := putArtifact(ctx, c, o.bucket, key, account, bin)
-	if err != nil {
-		return err
-	}
 	ca := caFor(src.kind, o.caPEM, o.name)
+	key := "valkey-pg/" + o.name + "/valkey-pg"
+	var binSHA string
+	if o.pinned == "" {
+		t = st.begin("Uploading valkey-pg binary")
+		bin, err := os.ReadFile(o.binary)
+		if err != nil {
+			return err
+		}
+		if binSHA, err = putArtifact(ctx, c, o.bucket, key, account, bin); err != nil {
+			return err
+		}
+	} else {
+		t = st.begin("Pinning proxy image")
+	}
+	what := "s3://" + o.bucket + "/" + key
+	if o.pinned != "" {
+		what = o.pinned
+	}
 	if ca.mode == caFile {
 		if ca.sha, err = putArtifact(ctx, c, o.bucket, ca.key, account, o.caPEM); err != nil {
 			return err
 		}
-		st.ok(t, fmt.Sprintf("s3://%s/%s, CA bundle %s", o.bucket, key, ca.key))
-	} else {
-		st.ok(t, fmt.Sprintf("s3://%s/%s", o.bucket, key))
+		what += fmt.Sprintf(", CA bundle s3://%s/%s", o.bucket, ca.key)
 	}
+	st.ok(t, what)
 
 	// 7. Proxy host
 	t = st.begin("Launching proxy host")
@@ -380,10 +412,22 @@ func cmdAdd(args []string) error {
 	// The proxy host has no public IP and sits in a private subnet; its security
 	// group admits 5432/9187 only from the client security groups above.
 	sargs := serveArgs(publicationName(o.name), src.host, src.port, ca.path(), o.dbName, o.dbSecret, vkEndpoint, aws.ToString(sec.ARN), o.ttl, o.maxStale, o.l1mb, c.region)
-	ud := userData(o.bucket, key, c.region, account, binSHA, sargs, ca)
 	instTags := append([]ec2t.Tag{
 		tag("Name", "valkey-pg-"+o.name), tag("valkey-pg-replica", o.name), tag("valkey-pg-source", src.id), tag("project", "valkey-pg"),
-		tag("valkey-pg-db", o.dbName), tag("valkey-pg-db-secret", o.dbSecret), tag("valkey-pg-bucket", o.bucket)}, extra...)
+		tag("valkey-pg-db", o.dbName), tag("valkey-pg-db-secret", o.dbSecret)}, extra...)
+	if o.bucket != "" {
+		instTags = append(instTags, tag("valkey-pg-bucket", o.bucket))
+	}
+	var ud string
+	if o.pinned != "" {
+		if err := check("pinned image", o.pinned, pinnedImageRe); err != nil {
+			return err
+		}
+		ud = imageUserData(o.pinned, o.bucket, c.region, account, sargs, ca)
+		instTags = append(instTags, tag("valkey-pg-image", o.pinned))
+	} else {
+		ud = userData(o.bucket, key, c.region, account, binSHA, sargs, ca)
+	}
 	var inst *ec2.RunInstancesOutput
 	for attempt := 0; attempt < 10; attempt++ { // instance profile propagation is eventually consistent
 		inst, err = c.ec2.RunInstances(ctx, &ec2.RunInstancesInput{
@@ -659,17 +703,22 @@ func serveArgs(pub, host string, port int32, ca, db, dbSecret, valkey, valkeySec
 		pub, host, port, ca, db, dbSecret, valkey, valkeySecret, ttl, maxStale, l1mb, region)
 }
 
-func userData(bucket, key, region, account, sha, serveArgs string, ca caFetch) string {
-	var fetchCA string
+// fetchCAScript puts the CA bundle that verifies the upstream on the host:
+// the RDS global bundle, or the --upstream-ca file checked against its SHA-256.
+func fetchCAScript(bucket, region, account string, ca caFetch) string {
 	switch ca.mode {
 	case caRDS:
-		fetchCA = "curl -fsSL --retry 10 -o /opt/valkey-pg/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem\n"
+		return "curl -fsSL --retry 10 -o /opt/valkey-pg/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem\n"
 	case caFile:
-		fetchCA = fmt.Sprintf(`for i in $(seq 1 30); do aws s3api get-object --bucket %[1]s --key %[2]s --expected-bucket-owner %[4]s --region %[3]s /opt/valkey-pg/upstream-ca.pem >/dev/null && break || sleep 5; done
+		return fmt.Sprintf(`for i in $(seq 1 30); do aws s3api get-object --bucket %[1]s --key %[2]s --expected-bucket-owner %[4]s --region %[3]s /opt/valkey-pg/upstream-ca.pem >/dev/null && break || sleep 5; done
 echo "%[5]s  /opt/valkey-pg/upstream-ca.pem" | sha256sum -c -
 chmod 644 /opt/valkey-pg/upstream-ca.pem
 `, bucket, ca.key, region, account, ca.sha)
 	}
+	return ""
+}
+
+func userData(bucket, key, region, account, sha, serveArgs string, ca caFetch) string {
 	return fmt.Sprintf(`#!/bin/bash
 set -euxo pipefail
 mkdir -p /opt/valkey-pg
@@ -703,7 +752,7 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable --now valkey-pg
-`, bucket, key, region, serveArgs, account, sha, fetchCA)
+`, bucket, key, region, serveArgs, account, sha, fetchCAScript(bucket, region, account, ca))
 }
 
 // ---------- valkey-pg status ----------

@@ -49,17 +49,21 @@ const maxCABytes = 1 << 20
 type addOpts struct {
 	source, upstream, name, dbSecret, dbName  string
 	nodeType, vkVersion, proxyType, clientSGs string
-	bucket, binary                            string
+	bucket, binary, image                     string
 	subnetID, sourceSG, upstreamCA            string
 	maxStale, ttl                             time.Duration
 	l1mb                                      int
 	yes, allowReboot                          bool
 	region                                    string
 
+	imageSet, binarySet bool // named on the command line
+
 	// set by validate for --upstream
 	upHost string
 	upPort int32
 	caPEM  []byte // --upstream-ca file contents; nil for system roots
+
+	pinned string // --image resolved to repository@sha256:<digest>; "" uploads --binary
 }
 
 // validate checks every flag that can reach user-data, a tag or a shell
@@ -146,7 +150,7 @@ func (o *addOpts) validate() error {
 			return err
 		}
 	}
-	return nil
+	return o.imageMode()
 }
 
 // splitUpstream parses --upstream host:port. The pair also becomes the
