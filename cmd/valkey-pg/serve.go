@@ -28,9 +28,9 @@ func cmdServe(args []string) error {
 	listen := fs.String("listen", "127.0.0.1:5432", "client listen address (the replica endpoint)")
 	upstream := fs.String("upstream", "", "primary host:port")
 	upTLS := fs.String("upstream-tls", "verify-full", "verify-full | disable (disable is for local testing only)")
-	caFile := fs.String("upstream-ca", "", "PEM bundle for the primary's certificate (RDS global bundle)")
+	caFile := fs.String("upstream-ca", "", "PEM bundle that signed the primary's certificate (the RDS global bundle on RDS and Aurora), or system for the host's roots (default system)")
 	dbName := fs.String("db", "postgres", "database the change stream follows")
-	dbUser := fs.String("db-user", "", "role used for the change stream and catalog (needs REPLICATION / rds_replication)")
+	dbUser := fs.String("db-user", "", "role used for the change stream and catalog (needs REPLICATION, or rds_replication on RDS and Aurora, and CREATE on the database)")
 	dbPass := fs.String("db-password-env", "VALKEY_PG_DB_PASSWORD", "env var holding the db password")
 	dbSecret := fs.String("db-secret-arn", "", "Secrets Manager secret {username,password} (overrides db-user/password)")
 	vkAddr := fs.String("valkey", "127.0.0.1:6379", "Valkey host:port")
@@ -167,6 +167,7 @@ type statusDoc struct {
 	AppliedLSN     string           `json:"applied_lsn"`
 	LastCommitAgo  float64          `json:"last_commit_age_s"`
 	CDCLag         any              `json:"cdc_lag"`
+	CDCBlocker     string           `json:"cdc_blocker,omitempty"`
 	HitLatency     any              `json:"hit_latency"`
 	TablesKnown    int              `json:"tables_known"`
 	TablesCachable int              `json:"tables_cacheable"`
@@ -186,6 +187,9 @@ func serveStatus(ctx context.Context, addr string, srv *proxy.Server, st *cdc.St
 			CDCLag:     st.Lag.Snapshot().Summary(), HitLatency: srv.HitLat.Snapshot().Summary(),
 			TablesKnown: total, TablesCachable: cacheable, Time: time.Now(),
 			L1Hits: c.L1Hits.Load(), MaxStalenessMs: st.MaxStaleness.Milliseconds(),
+		}
+		if !d.Ready {
+			d.CDCBlocker = st.Blocker()
 		}
 		if t := st.LastCommit(); !t.IsZero() {
 			d.LastCommitAgo = time.Since(t).Seconds()
@@ -218,7 +222,7 @@ func upstreamTLSConfig(mode, host, caFile string) (*tls.Config, error) {
 		return nil, fmt.Errorf("unknown upstream-tls mode %q", mode)
 	}
 	t := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-	if caFile != "" {
+	if caFile != "" && caFile != "system" {
 		pem, err := os.ReadFile(caFile)
 		if err != nil {
 			return nil, err

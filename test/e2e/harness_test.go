@@ -42,7 +42,7 @@ import (
 )
 
 // The defaults are the local setup in AGENTS.md. The VALKEY_PG_E2E_* variables
-// point the suite at any other Postgres (Aurora, Lakebase, self-managed),
+// point the suite at any other Postgres (Aurora, self-managed, other clouds),
 // with TLS when VALKEY_PG_E2E_TLS=verify-full.
 var (
 	pgHost    = envOr("VALKEY_PG_E2E_HOST", "127.0.0.1")

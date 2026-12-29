@@ -1,6 +1,7 @@
 // valkey-pg: a Valkey "read replica" for PostgreSQL.
 //
-//	valkey-pg add      --source <rds-instance-id>   attach a Valkey replica to an RDS primary
+//	valkey-pg add      --source <rds-instance-or-aurora-cluster-id>   attach a Valkey replica to RDS or Aurora
+//	valkey-pg add      --upstream <host:port> ...   attach one to any other PostgreSQL
 //	valkey-pg status   --name <replica>             show endpoint, hit rate, freshness
 //	valkey-pg remove   --name <replica>             tear it down and clean the primary
 //	valkey-pg serve    ...                          the proxy + CDC process (runs on the replica host)
@@ -53,7 +54,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: valkey-pg <command> [flags]
 
-  add      attach a Valkey read replica to an RDS PostgreSQL primary
+  add      attach a Valkey read replica to a PostgreSQL primary (RDS, Aurora, or any with --upstream)
   status   show a Valkey replica's endpoint, hit rate and freshness
   remove   delete a Valkey replica and clean up the primary
   fit      estimate how much of a database's read time is cacheable

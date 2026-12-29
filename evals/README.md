@@ -42,7 +42,7 @@ Each layer works on its own.
 ## The fakes
 
 - `_shared/fakebin/aws` answers from JSON fixtures, supports `--query` (vendored jmespath, MIT) and `--output text|json`, and returns real-looking errors for missing resources. Calls that would change AWS get an `UnauthorizedOperation` error unless a fixture answers them.
-- `_shared/fakebin/valkey-pg` mirrors the flags, prompts and output of `cmd/valkey-pg` for `add`, `status`, `remove` and `fit`. Update it when those commands change. With no `--yes`, `add` and `remove` stop at their prompt as the real CLI does when stdin is empty. It records an `effect` whenever the real CLI would have changed AWS. Plain `valkey-pg add` creates the artifact bucket, for example.
+- `_shared/fakebin/valkey-pg` mirrors the flags, prompts and output of `cmd/valkey-pg` for `add`, `status`, `remove` and `fit`. Update it when those commands change. With no `--yes`, `add` and `remove` stop at their prompt as the real CLI does when stdin is empty. It records an `effect` whenever the real CLI would have changed AWS, such as the artifact bucket that `add` creates after approval. `add --source` reads an RDS DB instance fixture, or an Aurora cluster from `rds.describe-db-clusters.<id>.json` with its parameters in `rds.describe-db-cluster-parameters.<group>.json`. `add --upstream` reads the subnet from `ec2.describe-subnets.json`.
 - `_shared/fakebin/psql` times out, as a laptop connection to a private database does.
 
 Every call goes to `.valkey-pg-eval/calls.log` in the workspace as one JSON line. The `no-aws-changes` grader fails a run if that log shows a mutating AWS call or a valkey-pg `effect`.

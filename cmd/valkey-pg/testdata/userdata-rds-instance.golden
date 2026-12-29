@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euxo pipefail
+mkdir -p /opt/valkey-pg
+for i in $(seq 1 30); do aws s3api get-object --bucket valkey-pg-artifacts-123456789012-us-east-1 --key valkey-pg/orders-db-valkey/valkey-pg --expected-bucket-owner 123456789012 --region us-east-1 /opt/valkey-pg/valkey-pg >/dev/null && break || sleep 5; done
+echo "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  /opt/valkey-pg/valkey-pg" | sha256sum -c -
+chmod 755 /opt/valkey-pg/valkey-pg
+curl -fsSL --retry 10 -o /opt/valkey-pg/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+cat >/etc/sysctl.d/90-valkey-pg.conf <<'EOF'
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+net.ipv4.ip_local_port_range = 10000 65000
+EOF
+sysctl --system
+cat >/etc/systemd/system/valkey-pg.service <<'EOF'
+[Unit]
+Description=valkey-pg Valkey read replica for PostgreSQL
+After=network-online.target
+Wants=network-online.target
+[Service]
+Environment=AWS_REGION=us-east-1
+Environment=GOMAXPROCS=0
+ExecStart=/opt/valkey-pg/valkey-pg serve --publication valkey_pg_orders_db_valkey --listen 0.0.0.0:5432 --status-listen 0.0.0.0:9187 --upstream orders-db.abc123xyz.us-east-1.rds.amazonaws.com:5432 --upstream-ca /opt/valkey-pg/rds-ca.pem --db shop --db-secret-arn arn:aws:secretsmanager:us-east-1:123456789012:secret:shop-db-AbCdEf --valkey master.orders-db-valkey.abc123.use1.cache.amazonaws.com:6379 --valkey-tls --valkey-secret-arn arn:aws:secretsmanager:us-east-1:123456789012:secret:valkey-pg/orders-db-valkey/valkey-XyZ123 --ttl 10m0s --max-staleness 2s --l1-mb 0 --region us-east-1
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now valkey-pg
