@@ -80,6 +80,7 @@ type State struct {
 	catalog    atomic.Pointer[map[string]tableInfo]
 	lastCommit atomic.Int64
 	lastRecv   atomic.Int64 // unix nanos of the last message from the primary's walsender
+	blocker    atomic.Pointer[string]
 	catVersion atomic.Uint64
 	refresh    chan struct{}
 
@@ -194,6 +195,18 @@ func (s *State) Ready() bool {
 	last := s.lastRecv.Load()
 	return last == 0 || time.Since(time.Unix(0, last)) < s.MaxStaleness+3*time.Second
 }
+
+// Blocker names the setup problem that keeps the change stream down (see
+// Classify), or "" when it is streaming or the last failure looked transient.
+func (s *State) Blocker() string {
+	if b := s.blocker.Load(); b != nil {
+		return *b
+	}
+	return ""
+}
+
+func (s *State) setBlocker(b string) { s.blocker.Store(&b) }
+
 func (s *State) Epoch() uint64   { return s.epoch.Load() }
 func (s *State) Applied() uint64 { return s.applied.Load() }
 func (s *State) LastCommit() time.Time {
@@ -262,7 +275,13 @@ func (r *Runner) Run(ctx context.Context) {
 			return
 		}
 		r.St.C.Inc("cdc_restarts")
-		r.Log.Error("cdc stream stopped; cache bypassed until it reconnects", "err", err)
+		if b := Classify(err); b != "" {
+			r.St.setBlocker(b)
+			r.Log.Error("cdc stream can't start; cache bypassed until the primary is fixed", "err", err, "blocker", b)
+		} else {
+			r.St.setBlocker("")
+			r.Log.Error("cdc stream stopped; cache bypassed until it reconnects", "err", err)
+		}
 		if time.Since(start) > time.Minute {
 			backoff = time.Second
 		}
@@ -298,6 +317,9 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	defer meta.Close(context.Background()) // runs last: after cancel and loops.Wait below
 	defer loops.Wait()
 	defer cancel()
+	if err := checkServer(ctx, meta); err != nil {
+		return err
+	}
 	// Never queue behind (or block) the customer's DDL for long.
 	if _, err := meta.Exec(ctx, `SET lock_timeout = '2s'`); err != nil {
 		return err
@@ -316,7 +338,7 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	}
 	conn, err := pgconn.ConnectConfig(ctx, pc)
 	if err != nil {
-		return fmt.Errorf("replication connect: %w", err)
+		return privilegeError(BlockerReplication, fmt.Errorf("replication connect: %w", err))
 	}
 	defer conn.Close(context.Background())
 
@@ -343,6 +365,7 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	r.St.applied.Store(uint64(startLSN))
 	r.St.tables.Range(func(_, v any) bool { v.(*tableGen).pendingFrom.Store(0); return true })
 	r.St.epoch.Store(randomEpoch())
+	r.St.setBlocker("")
 	r.St.ready.Store(true)
 	r.Log.Info("cdc streaming", "slot", slot, "start_lsn", startLSN.String(), "publication", r.Pub)
 
@@ -500,7 +523,7 @@ func (r *Runner) ensurePublication(ctx context.Context, c *pgx.Conn) error {
 	}
 	_, err := c.Exec(ctx, fmt.Sprintf(`CREATE PUBLICATION %s WITH (publish = 'insert, update, delete, truncate', publish_via_partition_root = true)`, pgx.Identifier{r.Pub}.Sanitize()))
 	if err != nil {
-		return fmt.Errorf("create publication (needs rds.logical_replication=1 and CREATE on the database): %w", err)
+		return privilegeError(BlockerCreate, fmt.Errorf("create publication (needs CREATE on the database): %w", err))
 	}
 	r.Log.Info("created publication", "name", r.Pub)
 	return nil
@@ -522,7 +545,7 @@ func (r *Runner) installDDLTrigger(ctx context.Context, c *pgx.Conn) {
 		     FOR r IN SELECT p.pubname, n.nspname, c.relname
 		              FROM pg_publication_rel pr JOIN pg_publication p ON p.oid = pr.prpubid
 		              JOIN pg_class c ON c.oid = pr.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-		              WHERE p.pubname LIKE 'valkey-pg\_%' AND NOT (CASE c.relreplident
+		              WHERE p.pubname LIKE 'valkey\_pg\_%' AND NOT (CASE c.relreplident
 		         WHEN 'f' THEN true
 		         WHEN 'd' THEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND i.indimmediate)
 		         WHEN 'i' THEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisreplident)
@@ -546,7 +569,7 @@ func (r *Runner) installDDLTrigger(ctx context.Context, c *pgx.Conn) {
 	}
 	for _, s := range stmts {
 		if _, err := c.Exec(ctx, s); err != nil {
-			r.Log.Warn("DDL event trigger not installed; schema changes made directly on the primary rely on TTL", "err", err)
+			r.Log.Warn("DDL event trigger not installed (needs superuser, or rds_superuser on RDS and Aurora); schema changes made directly on the primary rely on TTL", "err", err)
 			r.St.C.Inc("ddl_trigger_missing")
 			return
 		}
@@ -734,7 +757,7 @@ func Teardown(ctx context.Context, cfg PGConfig, pub string) error {
 	// The event trigger and schema are shared by every valkey-pg replica of this
 	// database: drop them only when no other valkey-pg publication remains.
 	var others int
-	if err := c.QueryRow(ctx, `SELECT count(*) FROM pg_publication WHERE pubname LIKE 'valkey-pg\_%'`).Scan(&others); err != nil {
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM pg_publication WHERE pubname LIKE 'valkey\_pg\_%'`).Scan(&others); err != nil {
 		errs = append(errs, err.Error())
 	} else if others == 0 {
 		for _, s := range []string{`DROP EVENT TRIGGER IF EXISTS valkey_pg_ddl`, `DROP FUNCTION IF EXISTS valkey_pg.ddl_notify()`} {
@@ -743,7 +766,7 @@ func Teardown(ctx context.Context, cfg PGConfig, pub string) error {
 			}
 		}
 		// RESTRICT: if the customer keeps their own objects in a schema named
-		// valkey-pg, it stays. Only an empty schema is removed.
+		// valkey_pg, it stays. Only an empty schema is removed.
 		_, _ = c.Exec(ctx, `DROP SCHEMA IF EXISTS valkey_pg RESTRICT`)
 	}
 	if len(errs) > 0 {
