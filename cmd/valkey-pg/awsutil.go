@@ -67,7 +67,7 @@ func addDBFlags(fs *flag.FlagSet) dbFlags {
 	return dbFlags{
 		upstream: fs.String("upstream", "", "primary host:port"),
 		tlsMode:  fs.String("upstream-tls", "verify-full", "verify-full | disable"),
-		ca:       fs.String("upstream-ca", "", "PEM bundle for the primary's certificate"),
+		ca:       fs.String("upstream-ca", "", "PEM bundle that signed the primary's certificate, or system for the host's roots (default system)"),
 		db:       fs.String("db", "postgres", "database"),
 		user:     fs.String("db-user", "", "role"),
 		passEnv:  fs.String("db-password-env", "VALKEY_PG_DB_PASSWORD", "env var holding the password"),

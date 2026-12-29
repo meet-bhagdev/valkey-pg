@@ -7,11 +7,14 @@
       "Action": [
         "ec2:DescribeInstances",
         "ec2:DescribeSecurityGroups",
+        "ec2:DescribeSubnets",
         "elasticache:DescribeCacheEngineVersions",
         "elasticache:DescribeCacheSubnetGroups",
         "elasticache:DescribeReplicationGroups",
         "elasticache:ListTagsForResource",
         "iam:GetRole",
+        "rds:DescribeDBClusterParameters",
+        "rds:DescribeDBClusters",
         "rds:DescribeDBInstances",
         "rds:DescribeDBParameters",
         "secretsmanager:DescribeSecret",
@@ -30,6 +33,18 @@
       "Resource": [
         "arn:aws:rds:*:*:pg:REPLACE_WITH_PARAMETER_GROUP",
         "arn:aws:rds:*:*:db:REPLACE_WITH_SOURCE_INSTANCE"
+      ]
+    },
+    {
+      "Sid": "EnableLogicalReplicationOnAuroraSource",
+      "Effect": "Allow",
+      "Action": [
+        "rds:ModifyDBClusterParameterGroup",
+        "rds:RebootDBInstance"
+      ],
+      "Resource": [
+        "arn:aws:rds:*:*:cluster-pg:REPLACE_WITH_CLUSTER_PARAMETER_GROUP",
+        "arn:aws:rds:*:*:db:REPLACE_WITH_WRITER_INSTANCE"
       ]
     },
     {
