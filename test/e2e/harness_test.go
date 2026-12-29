@@ -15,6 +15,8 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -39,13 +41,58 @@ import (
 	"github.com/meet-bhagdev/valkey-pg/internal/proxy"
 )
 
-const (
-	pgHost = "127.0.0.1"
-	pgPort = 55432
-	dbName = "valkey_pg_e2e"
-	dbUser = "pgadmin"
-	vkAddr = "127.0.0.1:56379"
+// The defaults are the local setup in AGENTS.md. The VALKEY_PG_E2E_* variables
+// point the suite at any other Postgres (Aurora, Lakebase, self-managed),
+// with TLS when VALKEY_PG_E2E_TLS=verify-full.
+var (
+	pgHost    = envOr("VALKEY_PG_E2E_HOST", "127.0.0.1")
+	pgPort    = envInt("VALKEY_PG_E2E_PORT", 55432)
+	dbName    = envOr("VALKEY_PG_E2E_DB", "valkey_pg_e2e")
+	dbUser    = envOr("VALKEY_PG_E2E_USER", "pgadmin")
+	vkAddr    = envOr("VALKEY_PG_E2E_VALKEY", "127.0.0.1:56379")
+	passFile  = envOr("VALKEY_PG_E2E_PASS_FILE", "/tmp/valkey-pg-local/pass")
+	vpassFile = envOr("VALKEY_PG_E2E_VPASS_FILE", "/tmp/valkey-pg-local/vpass")
+	pgTLS     *tls.Config // nil: plaintext to Postgres (the local default)
 )
+
+func envOr(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+func envInt(k string, d int) int {
+	if n, err := strconv.Atoi(os.Getenv(k)); err == nil {
+		return n
+	}
+	return d
+}
+
+// upstreamTLS reads VALKEY_PG_E2E_TLS (disable | verify-full) and
+// VALKEY_PG_E2E_CA (PEM bundle; the system roots when unset).
+func upstreamTLS() (*tls.Config, error) {
+	switch m := os.Getenv("VALKEY_PG_E2E_TLS"); m {
+	case "", "disable":
+		return nil, nil
+	case "verify-full":
+		cfg := &tls.Config{ServerName: pgHost, MinVersion: tls.VersionTLS12}
+		if ca := os.Getenv("VALKEY_PG_E2E_CA"); ca != "" {
+			pem, err := os.ReadFile(ca)
+			if err != nil {
+				return nil, err
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(pem) {
+				return nil, fmt.Errorf("no certificates in %s", ca)
+			}
+			cfg.RootCAs = pool
+		}
+		return cfg, nil
+	default:
+		return nil, fmt.Errorf("VALKEY_PG_E2E_TLS=%q: want disable or verify-full", m)
+	}
+}
 
 var (
 	pgPass string
@@ -60,11 +107,16 @@ func TestMain(m *testing.M) {
 		fmt.Println("e2e: skipped in -short mode")
 		os.Exit(0)
 	}
-	p, err1 := os.ReadFile("/tmp/valkey-pg-local/pass")
-	v, err2 := os.ReadFile("/tmp/valkey-pg-local/vpass")
+	p, err1 := os.ReadFile(passFile)
+	v, err2 := os.ReadFile(vpassFile)
 	if err1 != nil || err2 != nil {
-		fmt.Println("e2e: /tmp/valkey-pg-local/pass or vpass missing; skipping")
+		fmt.Printf("e2e: %s or %s missing; skipping\n", passFile, vpassFile)
 		os.Exit(0)
+	}
+	var err error
+	if pgTLS, err = upstreamTLS(); err != nil {
+		fmt.Println("e2e:", err)
+		os.Exit(1)
 	}
 	pgPass, vkPass = strings.TrimSpace(string(p)), strings.TrimSpace(string(v))
 	// Every test uses fixed table names in valkey_pg_e2e, so two runs at once (for
@@ -176,7 +228,7 @@ type env struct {
 }
 
 func pgCfg() cdc.PGConfig {
-	return cdc.PGConfig{Host: pgHost, Port: pgPort, User: dbUser, Password: pgPass, Database: dbName}
+	return cdc.PGConfig{Host: pgHost, Port: pgPort, User: dbUser, Password: pgPass, Database: dbName, TLS: pgTLS}
 }
 
 func startProxy(t *testing.T, o opts) *env {
@@ -187,8 +239,8 @@ func startProxy(t *testing.T, o opts) *env {
 	log := slog.New(sink)
 	pub := fmt.Sprintf("valkey_pg_e2e_%s_%d", runID, pubSeq.Add(1))
 	cfg := pgCfg()
-	if o.cdcPort != 0 {
-		cfg.Port = o.cdcPort
+	if o.cdcPort != 0 { // a local TCP relay in front of Postgres; TLS still verifies pgHost
+		cfg.Host, cfg.Port = "127.0.0.1", o.cdcPort
 	}
 	runner := &cdc.Runner{Cfg: cfg, Pub: pub, St: st, Log: log}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -205,7 +257,7 @@ func startProxy(t *testing.T, o opts) *env {
 		t.Fatal(err)
 	}
 	srv := proxy.NewServer(proxy.Config{
-		Upstream: fmt.Sprintf("%s:%d", pgHost, pgPort), ClientTLS: tlsCfg, RequireClientTLS: true, Database: dbName,
+		Upstream: fmt.Sprintf("%s:%d", pgHost, pgPort), UpstreamTLS: pgTLS, ClientTLS: tlsCfg, RequireClientTLS: true, Database: dbName,
 	}, st, c, log)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -278,6 +330,7 @@ func directConfig(t testing.TB, mode pgx.QueryExecMode) *pgx.ConnConfig {
 		panic(err)
 	}
 	c.Password = pgPass
+	c.TLSConfig, c.Fallbacks = pgTLS, nil
 	c.DefaultQueryExecMode = mode
 	return c
 }
