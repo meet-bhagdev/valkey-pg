@@ -7,7 +7,7 @@ A Postgres wire-protocol proxy that answers repeated SELECTs from Valkey and kee
 valkey-pg sits between your app and your PostgreSQL primary, on Amazon RDS, Aurora, or a server you run yourself. When a read misses, valkey-pg runs it on the primary and stores the result in Valkey on Amazon ElastiCache. The next time the same query arrives, Valkey answers it. Writes are never cached. They go to the primary, and the primary's change stream tells valkey-pg which tables changed, so their cached results are dropped. A cached result can be up to 2 s behind the primary by default.
 
 > [!IMPORTANT]
-> valkey-pg is a proof of concept, not a supported product, an AWS service, or part of the Valkey project. It runs on one proxy host and one cache node, with no high availability. It is tested on Amazon RDS for PostgreSQL 18.7 and Aurora PostgreSQL 18.7, and its test suite runs against self-managed PostgreSQL 18. No image is published yet, so for now you build the CLI from source. Try it on a copy of your database first.
+> valkey-pg is a proof of concept, not a supported product, an AWS service, or part of the Valkey project. It runs on one proxy host and one cache node, with no high availability. It is tested on Amazon RDS for PostgreSQL 18.7 and Aurora PostgreSQL 18.7, and self-managed PostgreSQL 14 and 18 on EC2. No image is published yet, so for now you build the CLI from source. Try it on a copy of your database first.
 
 ## Architecture
 
@@ -29,7 +29,7 @@ Your app changes only its read connection string.
 |---|---|---|
 | Amazon RDS for PostgreSQL 18.7 | benchmarks, the live demo, `add` and `remove` | `--source <db-instance-id>` |
 | Aurora PostgreSQL 18.7 | test suite (34 of 34), writer failover under load, `add` and `remove` ([notes](docs/compat/aurora.md)) | `--source <db-cluster-id>` |
-| Self-managed PostgreSQL 18 | test suite. A run on EC2 with PostgreSQL 14 and 18 is in progress | `--upstream <host:port>` |
+| Self-managed PostgreSQL 14.25 and 18.7 on EC2 | test suite with and without superuser, restart under load, `add` and `remove` ([notes](docs/compat/self-managed.md)) | `--upstream <host:port>` |
 | Other PostgreSQL 14 or later | not tested | `--upstream <host:port>` |
 
 You need:
@@ -131,7 +131,7 @@ Known gaps:
 - Changes are tracked per table, so one write drops every cached lookup on that table.
 - If the change stream falls behind without going silent, for example on a very large transaction, results can be older than the window.
 - A `REVOKE` can take up to 10 minutes to reach cached results.
-- Without superuser (`rds_superuser` on RDS and Aurora) the DDL trigger isn't installed, so results cached before a schema change can be served until they expire.
+- Without superuser, valkey-pg can't install its DDL trigger, so it checks for schema changes every second instead. A superuser can install the trigger once with `valkey-pg install-ddl-trigger`.
 - When a window ends, readers wait for the refresh instead of getting the previous result.
 
 | What `add` changes on your primary | After `remove` |
@@ -146,7 +146,7 @@ The DDL trigger swallows its own errors, so it can never fail your DDL. A table 
 
 Tests cover all of this ([details](docs/testing.md)):
 - A randomized test compares cached answers with Postgres while writers run. Every run, locally and on Aurora, found 0 mismatches.
-- 34 integration tests, including read-your-writes through triggers and a killed change stream.
+- 35 integration tests, including read-your-writes through triggers, a killed change stream, and a role without superuser.
 - 30 driver cases across 11 drivers that return byte-identical results.
 - Unit tests, fuzzing, and code and security reviews that found more than 40 bugs, all fixed.
 
@@ -182,7 +182,7 @@ It is a poor fit for mostly simple key lookups and for reads that must see every
 | [AGENT-SETUP.md](AGENT-SETUP.md) | step-by-step instructions for a coding agent |
 | [docs/how-it-works.md](docs/how-it-works.md) | caching rules, changes on the primary, code layout |
 | [docs/results.md](docs/results.md) | benchmark method and every result |
-| [docs/compat/aurora.md](docs/compat/aurora.md) | running on Aurora PostgreSQL |
+| [docs/compat/aurora.md](docs/compat/aurora.md), [docs/compat/self-managed.md](docs/compat/self-managed.md) | running on Aurora PostgreSQL and on self-managed PostgreSQL |
 | [docs/security.md](docs/security.md) | network, TLS, authentication, credentials |
 | [docs/limitations.md](docs/limitations.md) | where it fits and what it doesn't cover |
 | [docs/testing.md](docs/testing.md) | how it is tested |

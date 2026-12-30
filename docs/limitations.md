@@ -21,6 +21,6 @@ To measure the fit, run `valkey-pg fit` against the primary and each read replic
 - Invalidation is per table, so a write drops every cached primary-key lookup for its table.
 - Refreshes block viewers. When a window expires, viewers wait for the coalesced refresh instead of getting the previous result.
 - Cache keys carry no schema, so same-named tables in different schemas share one generation, which lowers the hit rate without serving wrong rows.
-- The event trigger flushes the cache on DDL. Without `rds_superuser` to install it, results cached before a schema change can be served until their TTL.
+- The event trigger flushes the cache on DDL. Without superuser (`rds_superuser` on RDS and Aurora) to install it, valkey-pg checks the catalog every second instead, so a schema change can take up to 1 s to clear the cache, and `valkey-pg install-ddl-trigger` run once as a superuser restores the trigger.
 - COPY, LISTEN and function-call messages turn the rest of a session into a plain relay that is never cached. Flush without Sync (asyncpg, postgres.js, cursors) only skips the cache until the client's next Sync.
 - valkey-pg does not cover IAM database authentication, Aurora Serverless v2 or global databases, more than one database per proxy, multi-AZ placement of the proxy, PostgreSQL versions other than 18 (14 to 17 are expected to work but not yet tested), ORMs, or the Rust and Npgsql drivers. [Driver compatibility](testing.md#driver-compatibility) lists the 30 driver modes that pass.

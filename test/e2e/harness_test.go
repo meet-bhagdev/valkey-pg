@@ -214,8 +214,9 @@ func (l *logSink) lastSlot() string {
 // ---------------- proxy environment ----------------
 
 type opts struct {
-	maxStale time.Duration
-	cdcPort  int // route the change stream through another port (fault injection)
+	maxStale     time.Duration
+	cdcPort      int  // route the change stream through another port (fault injection)
+	noDDLTrigger bool // never install the DDL event trigger (degraded mode)
 }
 
 type env struct {
@@ -242,7 +243,7 @@ func startProxy(t *testing.T, o opts) *env {
 	if o.cdcPort != 0 { // a local TCP relay in front of Postgres; TLS still verifies pgHost
 		cfg.Host, cfg.Port = "127.0.0.1", o.cdcPort
 	}
-	runner := &cdc.Runner{Cfg: cfg, Pub: pub, St: st, Log: log}
+	runner := &cdc.Runner{Cfg: cfg, Pub: pub, St: st, Log: log, SkipDDLTrigger: o.noDDLTrigger}
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan struct{})
 	go func() { defer close(runDone); runner.Run(ctx) }()
@@ -302,6 +303,26 @@ func (e *env) waitCacheable(t *testing.T, tables ...string) {
 			ok, _ := e.St.TableCacheable(name)
 			return ok
 		})
+	}
+}
+
+// needDDLTrigger skips a test that needs the valkey_pg_ddl event trigger when
+// this role could not install one and nobody else did.
+func needDDLTrigger(t *testing.T, st *cdc.State) {
+	t.Helper()
+	if !st.DDLTrigger() {
+		t.Skipf("no valkey_pg_ddl event trigger in %s: role %s cannot create event triggers (superuser, or rds_superuser on RDS) and none is installed; TestNoDDLTriggerDegradesSafely covers this mode", dbName, dbUser)
+	}
+}
+
+// needMembership skips a test that runs SET ROLE to roles dbUser can't assume.
+func needMembership(t *testing.T, roles ...string) {
+	t.Helper()
+	a := admin(t)
+	for _, r := range roles {
+		if scalar(t, a, "SELECT pg_has_role(current_user, $1, 'MEMBER')::text", r) != "true" {
+			t.Skipf("role %s is not a member of %s, so it cannot SET ROLE %s (a superuser can)", dbUser, r, r)
+		}
 	}
 }
 

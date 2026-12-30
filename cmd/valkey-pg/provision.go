@@ -473,9 +473,10 @@ func cmdAdd(args []string) error {
 	fmt.Printf("  Endpoint   %s:5432\n", host)
 	fmt.Printf("  Connect    postgres://<user>@%s:5432/%s?sslmode=require\n", host, o.dbName)
 	fmt.Printf("  Freshness  %s\n", freshnessLine(o.maxStale))
-	if sd.CDC["ddl_trigger_missing"] > 0 {
-		fmt.Printf("  Schema     the DDL event trigger needs superuser and isn't installed: after a schema change\n")
-		fmt.Printf("             on the primary, restart valkey-pg or cached results can last up to --ttl (%s)\n", o.ttl)
+	if !sd.DDLTrigger {
+		fmt.Printf("  Schema     no DDL event trigger (it needs superuser): schema changes are found by polling every %s,\n", cdc.CatalogEveryDegraded)
+		fmt.Printf("             so for up to that long results can have the old shape. To fix, a superuser runs\n")
+		fmt.Printf("             valkey-pg install-ddl-trigger --upstream %s:%d --db %s once\n", src.host, src.port, o.dbName)
 	}
 	fmt.Printf("\n  Swap this in wherever you use your read replica endpoint. Writes can keep going to the primary,\n")
 	fmt.Printf("  or through this endpoint (it forwards them and keeps read-your-writes per connection).\n")
@@ -604,7 +605,8 @@ func printUpstreamNeeds(o *addOpts) {
 	fmt.Printf("\n      valkey-pg never changes settings on %s and never restarts it. Step 8 needs:\n", o.upstream)
 	fmt.Printf("        - wal_level=logical (changing it takes a PostgreSQL restart)\n")
 	fmt.Printf("        - the role in %s with REPLICATION and CREATE on database %s\n", o.dbSecret, o.dbName)
-	fmt.Printf("        - optionally superuser for that role, for the DDL event trigger that flushes the cache on schema changes\n")
+	fmt.Printf("        - optionally superuser for that role, or valkey-pg install-ddl-trigger run once as a superuser, for the\n")
+	fmt.Printf("          DDL event trigger that flushes the cache on schema changes (without it valkey-pg polls every %s)\n", cdc.CatalogEveryDegraded)
 	fmt.Printf("        - TLS that verifies against %s for host %s\n", caLabel(o.upstreamCA), o.upHost)
 	fmt.Printf("      If one is missing, step 8 stops and names it.\n")
 }
@@ -830,6 +832,13 @@ func cmdStatus(args []string) error {
 		fmt.Printf("  hit latency     p50 %.3f ms  p99 %.3f ms (inside proxy)\n", hl["p50_ms"], hl["p99_ms"])
 	}
 	fmt.Printf("  tables          %d cacheable of %d\n", d.TablesCachable, d.TablesKnown)
+	if d.Ready {
+		trig := "active, flushes the cache in the DDL's transaction"
+		if !d.DDLTrigger {
+			trig = fmt.Sprintf("missing, schema changes found by polling every %s (valkey-pg install-ddl-trigger as a superuser fixes it)", cdc.CatalogEveryDegraded)
+		}
+		fmt.Printf("  ddl trigger     %s\n", trig)
+	}
 	fmt.Printf("  valkey memory   %s\n\n", d.ValkeyMemory)
 	return nil
 }

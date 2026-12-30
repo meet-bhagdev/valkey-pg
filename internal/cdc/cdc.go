@@ -83,6 +83,7 @@ type State struct {
 	blocker    atomic.Pointer[string]
 	catVersion atomic.Uint64
 	refresh    chan struct{}
+	ddlTrigger atomic.Bool // the valkey_pg_ddl event trigger is installed and fires
 
 	// MaxStaleness > 0 coalesces invalidations: a table's generation bumps at
 	// most once per window, so frequently-written tables stay cacheable with
@@ -209,6 +210,10 @@ func (s *State) setBlocker(b string) { s.blocker.Store(&b) }
 
 func (s *State) Epoch() uint64   { return s.epoch.Load() }
 func (s *State) Applied() uint64 { return s.applied.Load() }
+
+// DDLTrigger reports whether the valkey_pg_ddl event trigger is active. Without
+// it, schema changes are found by polling the catalog (CatalogEveryDegraded).
+func (s *State) DDLTrigger() bool { return s.ddlTrigger.Load() }
 func (s *State) LastCommit() time.Time {
 	if n := s.lastCommit.Load(); n > 0 {
 		return time.Unix(0, n)
@@ -263,7 +268,19 @@ type Runner struct {
 	// Credentials, if set, is called before every (re)connect so a rotated
 	// database secret is picked up.
 	Credentials func(ctx context.Context) (user, password string, err error)
+	// SkipDDLTrigger never tries to install the event trigger. One a superuser
+	// installed (valkey-pg install-ddl-trigger) is still used.
+	SkipDDLTrigger bool
+
+	fingerprints map[string]string // schema.table -> definition, polled only without the trigger
 }
+
+// The catalog is re-read this often. Without the DDL event trigger it is also
+// how schema changes and lost replica identities are found, so it runs faster.
+const (
+	CatalogEvery         = 10 * time.Second
+	CatalogEveryDegraded = time.Second
+)
 
 func (r *Runner) Run(ctx context.Context) {
 	backoff := time.Second
@@ -330,7 +347,7 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	if err := r.ensurePublication(ctx, meta); err != nil {
 		return err
 	}
-	r.installDDLTrigger(ctx, meta)
+	r.ensureDDLTrigger(ctx, meta)
 	if err := r.refreshCatalog(ctx, meta, true); err != nil {
 		return err
 	}
@@ -371,7 +388,8 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	r.St.epoch.Store(epoch)
 	r.St.setBlocker("")
 	r.St.ready.Store(true)
-	r.Log.Info("cdc streaming", "slot", slot, "start_lsn", startLSN.String(), "publication", r.Pub, "epoch", fmt.Sprintf("%016x", epoch))
+	r.Log.Info("cdc streaming", "slot", slot, "start_lsn", startLSN.String(), "publication", r.Pub,
+		"epoch", fmt.Sprintf("%016x", epoch), "ddl_trigger", r.St.DDLTrigger())
 
 	loops.Add(1)
 	go func() { defer loops.Done(); r.catalogLoop(ctx, meta) }()
@@ -553,78 +571,124 @@ func (r *Runner) ensurePublication(ctx context.Context, c *pgx.Conn) error {
 	return nil
 }
 
-// installDDLTrigger makes DDL on the primary emit a logical message so the
-// cache flushes. SECURITY DEFINER + swallow-all-errors: our trigger must
-// never make a customer's DDL fail.
-func (r *Runner) installDDLTrigger(ctx context.Context, c *pgx.Conn) {
-	stmts := []string{
-		`CREATE SCHEMA IF NOT EXISTS valkey_pg`,
-		`CREATE OR REPLACE FUNCTION valkey_pg.ddl_notify() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-		 DECLARE r record;
-		 BEGIN
-		   -- In the same transaction as the DDL: a table that just lost its
-		   -- replica identity leaves every valkey-pg publication, so its UPDATE and
-		   -- DELETE keep working.
-		   BEGIN
-		     FOR r IN SELECT p.pubname, n.nspname, c.relname
-		              FROM pg_publication_rel pr JOIN pg_publication p ON p.oid = pr.prpubid
-		              JOIN pg_class c ON c.oid = pr.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-		              WHERE p.pubname LIKE 'valkey\_pg\_%' AND NOT (CASE c.relreplident
-		         WHEN 'f' THEN true
-		         WHEN 'd' THEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND i.indimmediate)
-		         WHEN 'i' THEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisreplident)
-		         ELSE false END)
-		     LOOP
-		       EXECUTE format('ALTER PUBLICATION %I DROP TABLE %I.%I', r.pubname, r.nspname, r.relname);
-		     END LOOP;
-		   EXCEPTION WHEN OTHERS THEN NULL;
-		   END;
-		   BEGIN
-		     PERFORM pg_logical_emit_message(true, 'valkey_pg_ddl', tg_tag);
-		   EXCEPTION WHEN OTHERS THEN NULL;
-		   END;
-		 END $$`,
-		`DO $$ BEGIN
-		   IF NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'valkey_pg_ddl') THEN
-		     CREATE EVENT TRIGGER valkey_pg_ddl ON ddl_command_end EXECUTE FUNCTION valkey_pg.ddl_notify();
-		   END IF;
-		 END $$`,
-		`ALTER EVENT TRIGGER valkey_pg_ddl ENABLE ALWAYS`,
-	}
-	// Every valkey-pg replica of this database installs the same trigger, and
-	// after a failover they all reconnect at once. Concurrent CREATE OR
-	// REPLACE FUNCTION fails with "tuple concurrently updated", so take turns,
-	// and install all of it or none of it.
-	tx, err := c.Begin(ctx)
-	if err == nil {
-		defer func() { _ = tx.Rollback(context.Background()) }()
-		_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('valkey_pg_ddl_trigger'))`)
-	}
-	for _, s := range stmts {
-		if err != nil {
-			break
+// InstallDDLTrigger installs the event trigger that makes DDL on the primary
+// emit a logical message, so the cache flushes. It needs a role that can
+// create event triggers (superuser, or rds_superuser on RDS). It runs in one
+// transaction, so a role that can't leaves nothing behind. SECURITY DEFINER
+// and swallow-all-errors: the trigger must never make a customer's DDL fail.
+func InstallDDLTrigger(ctx context.Context, c *pgx.Conn) error {
+	return pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
+		// Every valkey-pg replica of this database installs the same trigger,
+		// and after a failover they all reconnect at once. Concurrent CREATE
+		// OR REPLACE FUNCTION fails with "tuple concurrently updated", so
+		// take turns.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('valkey_pg_ddl_trigger'))`); err != nil {
+			return err
 		}
-		_, err = tx.Exec(ctx, s)
+		for _, s := range ddlTriggerSQL {
+			if _, err := tx.Exec(ctx, s); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+var ddlTriggerSQL = []string{
+	`CREATE SCHEMA IF NOT EXISTS valkey_pg`,
+	`CREATE OR REPLACE FUNCTION valkey_pg.ddl_notify() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+	 DECLARE r record;
+	 BEGIN
+	   -- In the same transaction as the DDL: a table that just lost its
+	   -- replica identity leaves every valkey-pg publication, so its UPDATE and
+	   -- DELETE keep working.
+	   BEGIN
+	     FOR r IN SELECT p.pubname, n.nspname, c.relname
+	              FROM pg_publication_rel pr JOIN pg_publication p ON p.oid = pr.prpubid
+	              JOIN pg_class c ON c.oid = pr.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+	              WHERE p.pubname LIKE 'valkey\_pg\_%' AND NOT (CASE c.relreplident
+	         WHEN 'f' THEN true
+	         WHEN 'd' THEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND i.indimmediate)
+	         WHEN 'i' THEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisreplident)
+	         ELSE false END)
+	     LOOP
+	       EXECUTE format('ALTER PUBLICATION %I DROP TABLE %I.%I', r.pubname, r.nspname, r.relname);
+	     END LOOP;
+	   EXCEPTION WHEN OTHERS THEN NULL;
+	   END;
+	   BEGIN
+	     PERFORM pg_logical_emit_message(true, 'valkey_pg_ddl', tg_tag);
+	   EXCEPTION WHEN OTHERS THEN NULL;
+	   END;
+	 END $$`,
+	`DO $$ BEGIN
+	   IF NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'valkey_pg_ddl') THEN
+	     CREATE EVENT TRIGGER valkey_pg_ddl ON ddl_command_end EXECUTE FUNCTION valkey_pg.ddl_notify();
+	   END IF;
+	 END $$`,
+	`ALTER EVENT TRIGGER valkey_pg_ddl ENABLE ALWAYS`,
+}
+
+// ddlTriggerActiveSQL is true when valkey_pg_ddl exists, calls our function,
+// fires in every session_replication_role, and event triggers are not turned
+// off server-wide (event_triggers, PostgreSQL 17 and later).
+const ddlTriggerActiveSQL = `SELECT EXISTS (
+	  SELECT 1 FROM pg_event_trigger e JOIN pg_proc p ON p.oid = e.evtfoid JOIN pg_namespace n ON n.oid = p.pronamespace
+	  WHERE e.evtname = 'valkey_pg_ddl' AND e.evtevent = 'ddl_command_end' AND e.evtenabled = 'A'
+	    AND n.nspname = 'valkey_pg' AND p.proname = 'ddl_notify')
+	AND coalesce(current_setting('event_triggers', true), 'on') = 'on'`
+
+// ensureDDLTrigger installs the trigger if the role can, then records whether
+// one is active. A role that can't create event triggers (a non-superuser on
+// self-managed Postgres) still benefits from one a superuser installed.
+func (r *Runner) ensureDDLTrigger(ctx context.Context, c *pgx.Conn) {
+	var installErr error
+	if !r.SkipDDLTrigger {
+		installErr = InstallDDLTrigger(ctx, c)
 	}
-	if err == nil {
-		err = tx.Commit(ctx)
+	var active bool
+	if err := c.QueryRow(ctx, ddlTriggerActiveSQL).Scan(&active); err != nil {
+		r.Log.Warn("cannot check the DDL event trigger", "err", err)
 	}
-	if err != nil {
-		r.Log.Warn("DDL event trigger not installed (needs superuser, or rds_superuser on RDS and Aurora); schema changes made directly on the primary rely on TTL", "err", err)
+	r.setDDLTrigger(active, installErr, true)
+}
+
+// setDDLTrigger records the trigger's state. Losing it while streaming flushes
+// the cache, because DDL since it was dropped may have gone unseen.
+func (r *Runner) setDDLTrigger(active bool, installErr error, connecting bool) {
+	was := r.St.ddlTrigger.Swap(active)
+	switch {
+	case active && (connecting || !was):
+		r.Log.Info("DDL event trigger active", "trigger", "valkey_pg_ddl")
+	case !active && (connecting || was):
 		r.St.C.Inc("ddl_trigger_missing")
+		args := []any{"poll_every", CatalogEveryDegraded.String(),
+			"fix", "a superuser runs valkey-pg install-ddl-trigger once on this database"}
+		if installErr != nil {
+			args = append(args, "install_err", installErr.Error())
+		}
+		r.Log.Warn("DDL event trigger missing: degraded mode. Schema changes and tables that lose their replica identity are found by polling the catalog, so for up to one poll cached results can have the old shape and UPDATE/DELETE on such a table fail", args...)
+		if was && !connecting {
+			r.onDDL()
+		}
 	}
 }
 
 func (r *Runner) catalogLoop(ctx context.Context, meta *pgx.Conn) {
-	t := time.NewTicker(10 * time.Second)
-	defer t.Stop()
 	var last time.Time
 	for {
+		every := CatalogEvery
+		if !r.St.ddlTrigger.Load() {
+			every = CatalogEveryDegraded
+		}
+		t := time.NewTimer(every)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
 		case <-r.St.refresh:
+			t.Stop()
 			if d := time.Since(last); d < time.Second { // unknown tables (e.g. temp) must not hammer the primary
 				time.Sleep(time.Second - d)
 			}
@@ -639,10 +703,21 @@ func (r *Runner) catalogLoop(ctx context.Context, meta *pgx.Conn) {
 type relRow struct {
 	name, schema, kind, persistence, replident      string
 	rls, hasPK, isPartition, published, hasChildren bool
+	fingerprint                                     *string
 }
 
 func (r *Runner) refreshCatalog(ctx context.Context, c *pgx.Conn, initial bool) error {
 	version := r.St.catVersion.Load()
+	if !initial {
+		var active bool
+		if err := c.QueryRow(ctx, ddlTriggerActiveSQL).Scan(&active); err != nil {
+			return err
+		}
+		r.setDDLTrigger(active, nil, false)
+	}
+	poll := !r.St.ddlTrigger.Load()
+	// Without the trigger, a hash of each relation's definition (columns,
+	// types, privileges, identity) stands in for the DDL message.
 	rows, err := c.Query(ctx, `
 		SELECT c.relname, n.nspname, c.relkind::text, c.relpersistence::text, c.relreplident::text,
 		       c.relrowsecurity,
@@ -654,18 +729,22 @@ func (r *Runner) refreshCatalog(ctx context.Context, c *pgx.Conn, initial bool) 
 		       c.relispartition,
 		       EXISTS (SELECT 1 FROM pg_publication_rel pr JOIN pg_publication p ON p.oid = pr.prpubid
 		               WHERE p.pubname = $1 AND pr.prrelid = c.oid),
-		       c.relhassubclass
+		       c.relhassubclass,
+		       CASE WHEN $2::bool THEN md5(concat_ws(' ', c.oid::text, c.relkind::text, c.relacl::text,
+		         (SELECT string_agg(concat_ws(':', a.attnum::text, a.attname::text, a.atttypid::text, a.atttypmod::text,
+		                                      a.attcollation::text, a.attacl::text), ',' ORDER BY a.attnum)
+		          FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped))) END
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'valkey_pg')
 		  AND n.nspname NOT LIKE 'pg\_%'
-		  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')`, r.Pub)
+		  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')`, r.Pub, poll)
 	if err != nil {
 		return err
 	}
 	var list []relRow
 	for rows.Next() {
 		var x relRow
-		if err := rows.Scan(&x.name, &x.schema, &x.kind, &x.persistence, &x.replident, &x.rls, &x.hasPK, &x.isPartition, &x.published, &x.hasChildren); err != nil {
+		if err := rows.Scan(&x.name, &x.schema, &x.kind, &x.persistence, &x.replident, &x.rls, &x.hasPK, &x.isPartition, &x.published, &x.hasChildren, &x.fingerprint); err != nil {
 			rows.Close()
 			return err
 		}
@@ -675,6 +754,7 @@ func (r *Runner) refreshCatalog(ctx context.Context, c *pgx.Conn, initial bool) 
 	if rows.Err() != nil {
 		return rows.Err()
 	}
+	r.checkFingerprints(list, poll, initial)
 
 	old := *r.St.catalog.Load()
 	next := map[string]tableInfo{}
@@ -782,6 +862,37 @@ func (r *Runner) refreshCatalog(ctx context.Context, c *pgx.Conn, initial bool) 
 	return nil
 }
 
+// checkFingerprints flushes the cache when any relation's definition changed
+// since the last poll, which is what the DDL message does with the trigger.
+func (r *Runner) checkFingerprints(list []relRow, poll, initial bool) {
+	if !poll {
+		r.fingerprints = nil
+		return
+	}
+	next := make(map[string]string, len(list))
+	for _, x := range list {
+		if x.fingerprint != nil {
+			next[x.schema+"."+x.name] = *x.fingerprint
+		}
+	}
+	prev := r.fingerprints
+	r.fingerprints = next
+	if prev == nil || initial {
+		return // a new epoch or a fresh baseline: nothing cached under it yet
+	}
+	changed := len(prev) != len(next)
+	for k, v := range next {
+		if changed {
+			break
+		}
+		changed = prev[k] != v
+	}
+	if changed {
+		r.St.C.Inc("ddl_polled")
+		r.onDDL()
+	}
+}
+
 // Teardown removes everything valkey-pg created on the primary.
 func Teardown(ctx context.Context, cfg PGConfig, pub string) error {
 	c, err := cfg.Connect(ctx)
@@ -799,17 +910,36 @@ func Teardown(ctx context.Context, cfg PGConfig, pub string) error {
 	if err := c.QueryRow(ctx, `SELECT count(*) FROM pg_publication WHERE pubname LIKE 'valkey\_pg\_%'`).Scan(&others); err != nil {
 		errs = append(errs, err.Error())
 	} else if others == 0 {
-		for _, s := range []string{`DROP EVENT TRIGGER IF EXISTS valkey_pg_ddl`, `DROP FUNCTION IF EXISTS valkey_pg.ddl_notify()`} {
-			if _, err := c.Exec(ctx, s); err != nil {
+		// A trigger a superuser installed for a non-superuser proxy role
+		// (valkey-pg install-ddl-trigger) is not this role's to drop.
+		var foreign bool
+		if err := c.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_event_trigger
+		      WHERE evtname = 'valkey_pg_ddl' AND NOT pg_has_role(current_user, evtowner, 'MEMBER'))
+		  OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		      WHERE n.nspname = 'valkey_pg' AND p.proname = 'ddl_notify' AND NOT pg_has_role(current_user, p.proowner, 'MEMBER'))`).Scan(&foreign); err != nil {
+			errs = append(errs, err.Error())
+		} else if !foreign {
+			if err := RemoveDDLTrigger(ctx, c); err != nil {
 				errs = append(errs, err.Error())
 			}
 		}
-		// RESTRICT: if the customer keeps their own objects in a schema named
-		// valkey_pg, it stays. Only an empty schema is removed.
-		_, _ = c.Exec(ctx, `DROP SCHEMA IF EXISTS valkey_pg RESTRICT`)
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("teardown: %s", strings.Join(errs, "; "))
 	}
+	return nil
+}
+
+// RemoveDDLTrigger drops the event trigger, its function and the valkey_pg
+// schema if it is empty.
+func RemoveDDLTrigger(ctx context.Context, c *pgx.Conn) error {
+	for _, s := range []string{`DROP EVENT TRIGGER IF EXISTS valkey_pg_ddl`, `DROP FUNCTION IF EXISTS valkey_pg.ddl_notify()`} {
+		if _, err := c.Exec(ctx, s); err != nil {
+			return err
+		}
+	}
+	// RESTRICT: if the customer keeps their own objects in a schema named
+	// valkey_pg, it stays. Only an empty schema is removed.
+	_, _ = c.Exec(ctx, `DROP SCHEMA IF EXISTS valkey_pg RESTRICT`)
 	return nil
 }

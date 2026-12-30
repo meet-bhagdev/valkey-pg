@@ -17,6 +17,7 @@ import (
 // "tuple concurrently updated" on Aurora, so a replica reported
 // ddl_trigger_missing although the trigger was in place.
 func TestRegression_ConcurrentTriggerInstall(t *testing.T) {
+	needDDLTrigger(t, startProxy(t, opts{}).St)
 	const runners, rounds = 8, 3
 	for round := 0; round < rounds; round++ {
 		var wg sync.WaitGroup

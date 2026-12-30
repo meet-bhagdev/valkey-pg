@@ -49,6 +49,7 @@ func cmdServe(args []string) error {
 	clientAuth := fs.String("client-auth", "password", "password (client password over TLS, proxy does SCRAM to the primary) | passthrough (relay SCRAM; clients need channel_binding=disable)")
 	exclude := fs.String("exclude-tables", "", "comma-separated table names never to cache")
 	region := fs.String("region", os.Getenv("AWS_REGION"), "AWS region for Secrets Manager")
+	ddlTrigger := fs.Bool("install-ddl-trigger", true, "install the DDL event trigger if the role can (superuser, or rds_superuser on RDS); false only uses one installed with valkey-pg install-ddl-trigger")
 	_ = fs.Parse(args)
 	if *upstream == "" {
 		return errors.New("--upstream is required")
@@ -97,7 +98,7 @@ func cmdServe(args []string) error {
 	}
 	runner := &cdc.Runner{
 		Cfg: cdc.PGConfig{Host: host, Port: port, User: user, Password: pass, Database: *dbName, TLS: upstreamTLS},
-		Pub: *pub, St: st, Log: log, Exclude: ex,
+		Pub: *pub, St: st, Log: log, Exclude: ex, SkipDDLTrigger: !*ddlTrigger,
 	}
 	if *dbSecret != "" { // re-read on every reconnect so secret rotation works
 		runner.Credentials = func(ctx context.Context) (string, string, error) {
@@ -174,6 +175,8 @@ type statusDoc struct {
 	ValkeyMemory   string           `json:"valkey_used_memory"`
 	L1Hits         int64            `json:"l1_hits"`
 	MaxStalenessMs int64            `json:"max_staleness_ms"`
+	DDLTrigger     bool             `json:"ddl_trigger"`
+	Degraded       []string         `json:"degraded,omitempty"`
 	Time           time.Time        `json:"time"`
 }
 
@@ -187,6 +190,10 @@ func serveStatus(ctx context.Context, addr string, srv *proxy.Server, st *cdc.St
 			CDCLag:     st.Lag.Snapshot().Summary(), HitLatency: srv.HitLat.Snapshot().Summary(),
 			TablesKnown: total, TablesCachable: cacheable, Time: time.Now(),
 			L1Hits: c.L1Hits.Load(), MaxStalenessMs: st.MaxStaleness.Milliseconds(),
+			DDLTrigger: st.DDLTrigger(),
+		}
+		if st.Ready() && !d.DDLTrigger {
+			d.Degraded = append(d.Degraded, "no DDL event trigger: schema changes found by polling every "+cdc.CatalogEveryDegraded.String())
 		}
 		if !d.Ready {
 			d.CDCBlocker = st.Blocker()

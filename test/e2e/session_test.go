@@ -207,6 +207,7 @@ func TestSessionIsolationSetFromCurrent(t *testing.T) {
 // must stay in the session fingerprint; otherwise a role without privileges
 // is served rows cached for a role that has them.
 func TestSessionIsolationResetAllKeepsRole(t *testing.T) {
+	needMembership(t, "pg_read_all_data", "pg_monitor")
 	e := setupS4(t)
 	sql := "SELECT name FROM s4a.s4t ORDER BY id"
 	reader := e.connect(t, pgx.QueryExecModeSimpleProtocol)

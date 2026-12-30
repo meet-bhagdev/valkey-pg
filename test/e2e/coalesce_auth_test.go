@@ -22,11 +22,27 @@ func statCalls(t *testing.T, a *pgx.Conn, like string) int64 {
 	return n
 }
 
+// needPgStatStatements creates the extension the coalescing count reads, or
+// skips when it is missing and this role may not create it.
+func needPgStatStatements(t *testing.T) {
+	t.Helper()
+	a := admin(t)
+	if scalar(t, a, "SELECT count(*)::text FROM pg_extension WHERE extname = 'pg_stat_statements'") == "1" {
+		return
+	}
+	if _, err := a.Exec(context.Background(), "CREATE EXTENSION pg_stat_statements"); err != nil {
+		if strings.HasPrefix(errCode(err), "42501") {
+			t.Skipf("pg_stat_statements is not installed in %s and role %s may not create it (a superuser runs CREATE EXTENSION pg_stat_statements once): %v", dbName, dbUser, err)
+		}
+		t.Fatal(err)
+	}
+}
+
 // Scenario 11: 50 concurrent identical misses on a ~200ms query run on
 // Postgres about once, and every session gets the right answer.
 func TestCoalescing(t *testing.T) {
+	needPgStatStatements(t)
 	setupSQL(t, []string{`DROP TABLE IF EXISTS s11_cj`},
-		`CREATE EXTENSION IF NOT EXISTS pg_stat_statements`,
 		`CREATE TABLE s11_cj (id int PRIMARY KEY, x int NOT NULL)`,
 		`INSERT INTO s11_cj SELECT g, g % 97 FROM generate_series(1, 2000) g`,
 		`ANALYZE s11_cj`)

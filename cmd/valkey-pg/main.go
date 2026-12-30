@@ -45,6 +45,8 @@ func main() {
 		err = cmdDash(args)
 	case "dbclean":
 		err = cmdDBClean(args)
+	case "install-ddl-trigger":
+		err = cmdDDLTrigger(args)
 	case "version", "--version":
 		fmt.Println("valkey-pg", version)
 	case "-h", "--help", "help":
@@ -71,6 +73,7 @@ func usage(w io.Writer, code int) {
   load     create and fill the benchmark schemas
   bench    run the A/B benchmark
   dash     serve the live A/B dashboard on localhost
+  install-ddl-trigger  install the DDL event trigger as a superuser, so serve can run as a role without it
   version  print the version
 
 run 'valkey-pg <command> -h' for flags`)

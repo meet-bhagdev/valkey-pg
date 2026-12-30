@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -85,9 +86,12 @@ func TestPublicationSafety(t *testing.T) {
 	mustExec(t, a, "ALTER TABLE s8_pk DROP CONSTRAINT s8_pk_pkey")
 	// The event trigger unpublishes the table in the DDL's own transaction,
 	// so the very next UPDATE must work, not only after the catalog loop.
-	if err := tryUpdate(a, "UPDATE s8_pk SET v = v + 1"); err != "" {
-		t.Errorf("UPDATE right after DROP CONSTRAINT failed (%s): the event trigger did not unpublish the table in the same transaction", err)
-	}
+	t.Run("unpublished_in_ddl_transaction", func(t *testing.T) {
+		needDDLTrigger(t, e.St)
+		if err := tryUpdate(a, "UPDATE s8_pk SET v = v + 1"); err != "" {
+			t.Errorf("UPDATE right after DROP CONSTRAINT failed (%s): the event trigger did not unpublish the table in the same transaction", err)
+		}
+	})
 	took := waitUpdatable(t, a, "UPDATE s8_pk SET v = v + 1", 15*time.Second)
 	t.Logf("UPDATE works again %s after the primary key was dropped", took.Round(time.Millisecond))
 	if err := tryUpdate(a, "DELETE FROM s8_pk WHERE id = 99"); err != "" {
@@ -385,7 +389,12 @@ func TestRegression_DDLUnderReplicaRoleNotSeen(t *testing.T) {
 	sql := "SELECT * FROM s9r ORDER BY id"
 	e.untilHit(t, pc, sql)
 	tool := direct(t, pgx.QueryExecModeSimpleProtocol)
-	mustExec(t, tool, "SET session_replication_role = replica")
+	if _, err := tool.Exec(context.Background(), "SET session_replication_role = replica"); err != nil {
+		if strings.HasPrefix(errCode(err), "42501") {
+			t.Skipf("role %s may not SET session_replication_role (superuser, or GRANT SET ON PARAMETER from PostgreSQL 15): %v", dbUser, err)
+		}
+		t.Fatal(err)
+	}
 	mustExec(t, tool, "ALTER TABLE s9r ADD COLUMN extra int DEFAULT 7")
 	time.Sleep(3 * time.Second)
 	want := q(t, dc, sql)
@@ -445,7 +454,13 @@ func TestRegression_TeardownKeepsSharedTrigger(t *testing.T) {
 	pubB := fmt.Sprintf("valkey_pg_e2e_%s_%d", runID, pubSeq.Add(1))
 	start(pubA)
 	start(pubB)
-	t.Cleanup(func() { _ = cdc.Teardown(context.Background(), pgCfg(), pubB) })
+	t.Cleanup(func() {
+		_ = cdc.Teardown(context.Background(), pgCfg(), pubB)
+		_ = cdc.Teardown(context.Background(), pgCfg(), pubA) // already gone unless the test skips or fails early
+	})
+	if n := scalar(t, a, `SELECT count(*)::text FROM pg_event_trigger WHERE evtname = 'valkey_pg_ddl'`); n != "1" {
+		t.Skipf("no valkey_pg_ddl event trigger in %s: role %s cannot create event triggers (superuser, or rds_superuser on RDS)", dbName, dbUser)
+	}
 	if err := cdc.Teardown(context.Background(), pgCfg(), pubA); err != nil {
 		t.Fatalf("teardown %s: %v", pubA, err)
 	}
@@ -455,5 +470,73 @@ func TestRegression_TeardownKeepsSharedTrigger(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("tearing down %s dropped the shared event trigger while %s still exists", pubA, pubB)
+	}
+}
+
+// Without the DDL event trigger (a role that can't create one, for example a
+// non-superuser on self-managed Postgres) the proxy says so in its log and
+// status, and still finds schema changes and lost replica identities by
+// polling the catalog: within about a second, not after the TTL.
+func TestNoDDLTriggerDegradesSafely(t *testing.T) {
+	setupSQL(t, []string{`DROP TABLE IF EXISTS s9n, s9n_moved`},
+		`CREATE TABLE s9n (id int PRIMARY KEY, name text NOT NULL)`,
+		`INSERT INTO s9n VALUES (1, 'one'), (2, 'two')`)
+	e := startProxy(t, opts{noDDLTrigger: true})
+	if e.St.DDLTrigger() {
+		t.Skipf("a valkey_pg_ddl event trigger is already installed in %s, so the degraded mode can't be observed", dbName)
+	}
+	if !strings.Contains(e.Logs.String(), "DDL event trigger missing") || e.St.C.Get("ddl_trigger_missing") == 0 {
+		t.Errorf("degraded mode not reported: ddl_trigger_missing=%d, log:\n%s", e.St.C.Get("ddl_trigger_missing"), e.Logs.String())
+	}
+	e.waitCacheable(t, "s9n")
+	a := admin(t)
+	pc := e.connect(t, pgx.QueryExecModeSimpleProtocol)
+	dc := direct(t, pgx.QueryExecModeSimpleProtocol)
+	bound := cdc.CatalogEveryDegraded + 1500*time.Millisecond
+	converge := func(what, sql string, ok func(result) bool) {
+		t.Helper()
+		start := time.Now()
+		for {
+			got := q(t, pc, sql)
+			if ok(got) {
+				if want := q(t, dc, sql); !got.equal(want) {
+					t.Fatalf("%s: proxy %v, direct %v", what, got, want)
+				}
+				t.Logf("%s: seen through the proxy after %s", what, time.Since(start).Round(time.Millisecond))
+				return
+			}
+			if time.Since(start) > bound {
+				t.Fatalf("%s: proxy still serves %v after %s", what, got, bound)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	sql := "SELECT * FROM s9n ORDER BY id"
+	e.untilHit(t, pc, sql)
+	mustExec(t, a, "ALTER TABLE s9n ADD COLUMN extra int DEFAULT 7")
+	converge("ADD COLUMN", sql, func(r result) bool { return r.Err == "" && len(r.Cols) == 3 })
+
+	e.untilHit(t, pc, sql)
+	mustExec(t, a, "ALTER TABLE s9n RENAME COLUMN name TO label")
+	converge("RENAME COLUMN", sql, func(r result) bool { return r.Err == "" && strings.Contains(strings.Join(r.Cols, " "), "label") })
+
+	// A cached SELECT of a table that was renamed away must fail like it does on Postgres.
+	e.untilHit(t, pc, sql)
+	mustExec(t, a, "ALTER TABLE s9n RENAME TO s9n_moved")
+	converge("RENAME TABLE", sql, func(r result) bool { return r.Err != "" })
+	mustExec(t, a, "ALTER TABLE s9n_moved RENAME TO s9n")
+
+	// Losing the primary key: UPDATE fails until the poll unpublishes the table.
+	e.waitCacheable(t, "s9n")
+	waitFor(t, 5*time.Second, "s9n published", func() bool { return published(t, a, e.Pub, "s9n") })
+	mustExec(t, a, "ALTER TABLE s9n DROP CONSTRAINT s9n_pkey")
+	took := waitUpdatable(t, a, "UPDATE s9n SET extra = extra + 1", 15*time.Second)
+	t.Logf("UPDATE works again %s after the primary key was dropped", took.Round(time.Millisecond))
+	if took > bound {
+		t.Errorf("UPDATE on the primary failed for %s after DROP CONSTRAINT, want at most %s (one catalog poll)", took.Round(time.Millisecond), bound)
+	}
+	if ok, why := e.St.TableCacheable("s9n"); ok || why != "no_primary_key" {
+		t.Errorf("s9n cacheable=%v reason=%q after losing its primary key", ok, why)
 	}
 }
