@@ -58,13 +58,16 @@ The endpoint has no public address. To reach it from a laptop, use an SSM port f
 `serve` is the proxy itself and needs no AWS. Give it a PostgreSQL with `wal_level=logical`, a role with `REPLICATION` and `CREATE` on the database, and a Valkey. Keep everything on a private Docker network, and publish the proxy port only to 127.0.0.1.
 
 ```bash
-read -rs VALKEY_PG_DB_PASSWORD && export VALKEY_PG_DB_PASSWORD
+read -rs VALKEY_PG_DB_PASSWORD && export VALKEY_PG_DB_PASSWORD     # the role's password, kept out of history
+export VALKEY_PG_VALKEY_PASSWORD="$(openssl rand -hex 24)"            # Valkey keeps AUTH on
 docker network create valkey-pg
-docker run -d --name valkey --network valkey-pg valkey/valkey:9
+docker run -d --name valkey --network valkey-pg -e VALKEY_PG_VALKEY_PASSWORD valkey/valkey:9 \
+  sh -c 'exec valkey-server --requirepass "$VALKEY_PG_VALKEY_PASSWORD"'
 docker run -d --name valkey-pg --network valkey-pg -p 127.0.0.1:6432:5432 \
-  --read-only --cap-drop ALL --security-opt no-new-privileges -e VALKEY_PG_DB_PASSWORD \
+  --read-only --cap-drop ALL --security-opt no-new-privileges -e VALKEY_PG_DB_PASSWORD -e VALKEY_PG_VALKEY_PASSWORD \
   -v "$PWD/ca.pem:/ca.pem:ro" ghcr.io/meet-bhagdev/valkey-pg:<version> serve --listen 0.0.0.0:5432 \
-  --upstream db.internal.example.com:5432 --upstream-ca /ca.pem --db appdb --db-user app --valkey valkey:6379
+  --upstream db.internal.example.com:5432 --upstream-ca /ca.pem --db appdb --db-user app \
+  --valkey valkey:6379 --valkey-password-env VALKEY_PG_VALKEY_PASSWORD
 psql "host=127.0.0.1 port=6432 dbname=appdb user=app sslmode=require"
 ```
 
