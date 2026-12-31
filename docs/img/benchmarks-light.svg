@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="213" viewBox="0 0 830 213" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" role="img" aria-labelledby="t">
+<title id="t">RDS read replica versus valkey-pg: point lookup by id p50 0.36 ms to 0.36 ms with the in-proxy tier; revenue report over 5M orders p50 under load 9.3 s to 1.0 ms; pgbench branch aggregate p50 with a 1 s window 80 ms to 1.03 ms; dashboard reads per second with 64 clients 103 to 4,444.</title>
+<rect x="0.5" y="0.5" width="408.5" height="100" rx="14" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="20.5" y="34.5" font-size="13" fill="#6e6e73">Point lookup by id, p50, with the in-proxy tier</text>
+<text x="20.5" y="74.5"><tspan font-size="17" fill="#6e6e73">0.36 ms</tspan><tspan dx="10" font-size="17" fill="#6e6e73">→</tspan><tspan dx="10" font-size="26" font-weight="600" fill="#424245">0.36 ms</tspan></text>
+<rect x="421.0" y="0.5" width="408.5" height="100" rx="14" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="441.0" y="34.5" font-size="13" fill="#6e6e73">Revenue report over 5M orders, p50 under load</text>
+<text x="441.0" y="74.5"><tspan font-size="17" fill="#6e6e73">9.3 s</tspan><tspan dx="10" font-size="17" fill="#6e6e73">→</tspan><tspan dx="10" font-size="26" font-weight="600" fill="#0071e3">1.0 ms</tspan></text>
+<rect x="0.5" y="112.5" width="408.5" height="100" rx="14" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="20.5" y="146.5" font-size="13" fill="#6e6e73">pgbench branch aggregate, p50, 1 s window</text>
+<text x="20.5" y="186.5"><tspan font-size="17" fill="#6e6e73">80 ms</tspan><tspan dx="10" font-size="17" fill="#6e6e73">→</tspan><tspan dx="10" font-size="26" font-weight="600" fill="#0071e3">1.03 ms</tspan></text>
+<rect x="421.0" y="112.5" width="408.5" height="100" rx="14" fill="#ffffff" stroke="#d2d2d7" stroke-width="1"/>
+<text x="441.0" y="146.5" font-size="13" fill="#6e6e73">Dashboard reads per second, 64 clients</text>
+<text x="441.0" y="186.5"><tspan font-size="17" fill="#6e6e73">103</tspan><tspan dx="10" font-size="17" fill="#6e6e73">→</tspan><tspan dx="10" font-size="26" font-weight="600" fill="#0071e3">4,444</tspan></text>
+</svg>

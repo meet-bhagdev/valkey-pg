@@ -1,10 +1,23 @@
 # valkey-pg
 
-A Postgres wire-protocol proxy that answers repeated SELECTs from Valkey and keeps them fresh with the primary's logical replication stream.
+**A drop-in read replica for PostgreSQL, backed by Valkey.**
+
+valkey-pg is a Postgres proxy that caches the results of your repeated reads in Valkey and keeps them fresh with logical replication. Point your read connection string at it. Your drivers and your code stay the same.
 
 [![ci](https://github.com/meet-bhagdev/valkey-pg/actions/workflows/ci.yml/badge.svg)](https://github.com/meet-bhagdev/valkey-pg/actions/workflows/ci.yml)
 
-valkey-pg sits between your app and your PostgreSQL primary, on Amazon RDS, Aurora, or a server you run yourself. When a read misses, valkey-pg runs it on the primary and stores the result in Valkey on Amazon ElastiCache. The next time the same query arrives, Valkey answers it. valkey-pg never caches writes. It sends them to the primary. valkey-pg reads the primary's logical replication stream to see which tables changed and drops their cached results. A cached result can be up to 2 s behind the primary by default.
+- Repeated reads come back from Valkey in about a millisecond. Writes and everything else go to your primary.
+- A connection that writes through valkey-pg sees its own writes. Other connections see a change within about 2 s, by default.
+- It works with Amazon RDS for PostgreSQL, Aurora PostgreSQL, and PostgreSQL you run yourself.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/benchmarks-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/img/benchmarks-light.svg">
+    <img src="docs/img/benchmarks-light.svg" width="830" alt="RDS read replica versus valkey-pg. Point lookup by id, p50, with the in-proxy tier: 0.36 ms to 0.36 ms. Revenue report over 5M orders, p50 under load: 9.3 s to 1.0 ms. pgbench branch aggregate, p50, 1 s window: 80 ms to 1.03 ms. Dashboard reads per second, 64 clients: 103 to 4,444.">
+  </picture>
+</p>
+<p align="center"><em>An RDS read replica, then valkey-pg, on the same RDS for PostgreSQL primary with 50 writes/s. Every result, including where the replica wins, is in <a href="#where-it-wins-and-where-it-loses">Where it wins and where it loses</a>.</em></p>
 
 > [!IMPORTANT]
 > valkey-pg is a proof of concept, not a supported product, an AWS service, or part of the Valkey project. It runs on one proxy host and one cache node, with no high availability. We tested it on Amazon RDS for PostgreSQL 18.7, Aurora PostgreSQL 18.7, and self-managed PostgreSQL 14 and 18 on EC2. Try it on a copy of your database first.
