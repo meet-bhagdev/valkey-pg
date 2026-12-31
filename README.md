@@ -7,7 +7,7 @@ A Postgres wire-protocol proxy that answers repeated SELECTs from Valkey and kee
 valkey-pg sits between your app and your PostgreSQL primary, on Amazon RDS, Aurora, or a server you run yourself. When a read misses, valkey-pg runs it on the primary and stores the result in Valkey on Amazon ElastiCache. The next time the same query arrives, Valkey answers it. Writes are never cached. They go to the primary, and the primary's change stream tells valkey-pg which tables changed, so their cached results are dropped. A cached result can be up to 2 s behind the primary by default.
 
 > [!IMPORTANT]
-> valkey-pg is a proof of concept, not a supported product, an AWS service, or part of the Valkey project. It runs on one proxy host and one cache node, with no high availability. It is tested on Amazon RDS for PostgreSQL 18.7 and Aurora PostgreSQL 18.7, and self-managed PostgreSQL 14 and 18 on EC2. No image is published yet, so for now you build the CLI from source. Try it on a copy of your database first.
+> valkey-pg is a proof of concept, not a supported product, an AWS service, or part of the Valkey project. It runs on one proxy host and one cache node, with no high availability. It is tested on Amazon RDS for PostgreSQL 18.7 and Aurora PostgreSQL 18.7, and self-managed PostgreSQL 14 and 18 on EC2. Try it on a copy of your database first.
 
 ## Architecture
 
@@ -36,7 +36,7 @@ You need:
 - PostgreSQL 14 or later with logical replication on. On RDS and Aurora that is `rds.logical_replication = 1` in a custom parameter group. Elsewhere it is `wal_level = logical`.
 - a role that can replicate and create a publication, with its password in AWS Secrets Manager. The RDS and Aurora master user works, and `add` finds its managed secret by itself.
 - AWS credentials with the [operator policy](skills/valkey-pg/reference/operator-iam-policy.json).
-- Go 1.27.5+ and [zig](https://ziglang.org) to build from source, until the first image is published. After that, only Docker.
+- Docker and the AWS CLI on the machine you run valkey-pg from. There is nothing to build or install.
 
 The full list is in [docs/getting-started.md](docs/getting-started.md#prerequisites).
 
@@ -60,26 +60,28 @@ Ask me before you create anything, and separately before any reboot.
 
 ### By hand
 
+valkey-pg runs from its image. Pass it short-lived AWS keys from your current credentials:
+
 ```bash
-git clone https://github.com/meet-bhagdev/valkey-pg.git && cd valkey-pg
-make build dist                                                   # until the first image is published
-bin/valkey-pg add --source <rds-instance-id or aurora-cluster-id> --db <database>
-bin/valkey-pg status --name <name>
+eval "$(aws configure export-credentials --format env)"
+alias valkey-pg='docker run --rm -it -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION ghcr.io/meet-bhagdev/valkey-pg:v0.1.0'
+valkey-pg add --source <rds-instance-id or aurora-cluster-id> --db <database>
+valkey-pg status --name <name>
 ```
 
 For other PostgreSQL, such as a server on EC2, give `add` its address, a subnet that can reach it, and a secret for its role. `add` never changes that database's settings or restarts it.
 
 ```bash
-bin/valkey-pg add --upstream <host:5432> --name <name> --subnet-id <subnet-id> --db <database> \
+valkey-pg add --upstream <host:5432> --name <name> --subnet-id <subnet-id> --db <database> \
   --db-secret-arn <secret-arn> --client-sg <app-sg> --source-sg <database-sg> --upstream-ca <ca.pem>
 ```
 
 > [!WARNING]
 > On RDS and Aurora, if logical replication is off, `add` must reboot the primary (the writer, on Aurora) to turn it on. It asks first. The reboot took 1 min 21 s in our run. `--yes` alone never reboots, it also needs `--allow-reboot`.
 
-`add` lists every resource and waits for your yes. It takes 6 to 10 minutes, mostly creating the ElastiCache node, or 12 min 19 s with the reboot. Then point your read connection string at the endpoint it prints, with `sslmode=require` and your usual password. `bin/valkey-pg remove --name <name>` deletes everything `add` created.
+`add` lists every resource and waits for your yes. It takes 6 to 10 minutes, mostly creating the ElastiCache node, or 12 min 19 s with the reboot. Then point your read connection string at the endpoint it prints, with `sslmode=require` and your usual password. `valkey-pg remove --name <name>` deletes everything `add` created. The proxy host runs the same image, pinned to the exact digest shown in the list you approve.
 
-Once an image is published, the same commands run from Docker with nothing to build. See [docs/getting-started.md](docs/getting-started.md) for that, and for running the proxy next to any PostgreSQL without AWS.
+To run the proxy next to any PostgreSQL without AWS, see [docs/getting-started.md](docs/getting-started.md). To build from source, see [AGENTS.md](AGENTS.md#build-and-test).
 
 ## At a glance
 
