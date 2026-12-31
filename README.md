@@ -4,7 +4,7 @@ A Postgres wire-protocol proxy that answers repeated SELECTs from Valkey and kee
 
 [![ci](https://github.com/meet-bhagdev/valkey-pg/actions/workflows/ci.yml/badge.svg)](https://github.com/meet-bhagdev/valkey-pg/actions/workflows/ci.yml)
 
-valkey-pg sits between your app and your PostgreSQL primary, on Amazon RDS, Aurora, or a server you run yourself. When a read misses, valkey-pg runs it on the primary and stores the result in Valkey on Amazon ElastiCache. The next time the same query arrives, Valkey answers it. Writes are never cached. They go to the primary, and the primary's change stream tells valkey-pg which tables changed, so their cached results are dropped. A cached result can be up to 2 s behind the primary by default.
+valkey-pg sits between your app and your PostgreSQL primary, on Amazon RDS, Aurora, or a server you run yourself. When a read misses, valkey-pg runs it on the primary and stores the result in Valkey on Amazon ElastiCache. The next time the same query arrives, Valkey answers it. Writes are never cached. They go to the primary. valkey-pg reads the primary's logical replication stream to see which tables changed and drops their cached results. A cached result can be up to 2 s behind the primary by default.
 
 > [!IMPORTANT]
 > valkey-pg is a proof of concept, not a supported product, an AWS service, or part of the Valkey project. It runs on one proxy host and one cache node, with no high availability. It is tested on Amazon RDS for PostgreSQL 18.7 and Aurora PostgreSQL 18.7, and self-managed PostgreSQL 14 and 18 on EC2. Try it on a copy of your database first.
@@ -34,9 +34,9 @@ Your app changes only its read connection string.
 
 You need:
 - PostgreSQL 14 or later with logical replication on. On RDS and Aurora that is `rds.logical_replication = 1` in a custom parameter group. Elsewhere it is `wal_level = logical`.
-- a role that can replicate and create a publication, with its password in AWS Secrets Manager. The RDS and Aurora master user works, and `add` finds its managed secret by itself.
+- a database user with replication rights that can create a publication, and its password stored in AWS Secrets Manager. On RDS and Aurora you can use the master user. Its RDS-managed secret is detected automatically, so you don't need to pass one.
 - AWS credentials with the [operator policy](skills/valkey-pg/reference/operator-iam-policy.json).
-- Docker and the AWS CLI on the machine you run valkey-pg from. There is nothing to build or install.
+- Docker and the AWS CLI on the machine where you run valkey-pg. You don't build or install anything else.
 
 The full list is in [docs/getting-started.md](docs/getting-started.md#prerequisites).
 
@@ -60,7 +60,7 @@ Ask me before you create anything, and separately before any reboot.
 
 ### By hand
 
-valkey-pg runs from its image. Pass it short-lived AWS keys from your current credentials:
+valkey-pg runs as a Docker container. These commands pass it short-lived keys from your current AWS credentials:
 
 ```bash
 eval "$(aws configure export-credentials --format env)"
@@ -69,7 +69,7 @@ valkey-pg add --source <rds-instance-id or aurora-cluster-id> --db <database>
 valkey-pg status --name <name>
 ```
 
-For other PostgreSQL, such as a server on EC2, give `add` its address, a subnet that can reach it, and a secret for its role. `add` never changes that database's settings or restarts it.
+For other PostgreSQL, such as a server on EC2, pass its address, a subnet that can reach it, and the ARN of a secret for its user. `add` doesn't change that database's settings or restart it.
 
 ```bash
 valkey-pg add --upstream <host:5432> --name <name> --subnet-id <subnet-id> --db <database> \
@@ -77,9 +77,9 @@ valkey-pg add --upstream <host:5432> --name <name> --subnet-id <subnet-id> --db 
 ```
 
 > [!WARNING]
-> On RDS and Aurora, if logical replication is off, `add` must reboot the primary (the writer, on Aurora) to turn it on. It asks first. The reboot took 1 min 21 s in our run. `--yes` alone never reboots, it also needs `--allow-reboot`.
+> On RDS and Aurora, if logical replication is off, `add` must reboot the primary (the writer, on Aurora) to turn it on. It asks first. The reboot took 1 min 21 s in our run. `--yes` alone never reboots. A reboot also needs `--allow-reboot`.
 
-`add` lists every resource and waits for your yes. It takes 6 to 10 minutes, mostly creating the ElastiCache node, or 12 min 19 s with the reboot. Then point your read connection string at the endpoint it prints, with `sslmode=require` and your usual password. `valkey-pg remove --name <name>` deletes everything `add` created. The proxy host runs the same image, pinned to the exact digest shown in the list you approve.
+`add` lists every resource it will create and asks before it starts. It takes 6 to 10 minutes, mostly creating the ElastiCache node, or 12 min 19 s with the reboot. Then point your read connection string at the endpoint it prints, with `sslmode=require` and your usual password. `valkey-pg remove --name <name>` deletes everything `add` created. The proxy host runs the same image, pinned to the exact digest shown in the list you approve.
 
 To run the proxy next to any PostgreSQL without AWS, see [docs/getting-started.md](docs/getting-started.md). To build from source, see [AGENTS.md](AGENTS.md#build-and-test).
 
@@ -106,18 +106,18 @@ To run the proxy next to any PostgreSQL without AWS, see [docs/getting-started.m
 
 The valkey-pg read tier costs 78% less than three read replicas, or 59% less counting the primary. It serves all 300 reads/s with no errors. The replicas serve about 225, so matching it would take a fourth replica ($743.88 a month).
 
-What you give up:
+Trade-offs:
 - Results can be up to 2 s old, against 18 ms on the replicas. A connection that writes through valkey-pg always sees its own writes.
 - Misses and refreshes run on the primary. In one snapshot of the demo the primary ran at about 77% CPU, almost all of it from valkey-pg. In the benchmark, primary write p99 rose from 3.8 ms to 72 ms. You may need a larger primary, which shrinks the saving.
 - Read replicas are faster for simple primary-key lookups, 174,499 against 45,294 reads/s.
 
 Prices are us-east-1 on-demand list prices from December 29, 2026, without data transfer, backups or discounts ([source](site/lib/cost.ts)). A second proxy host and cache replica for availability would bring valkey-pg to $981.60 a month.
 
-## How it stays correct
+## Consistency
 
 1. Each cached result is stored under a key made from the SQL, its parameters, the user's role and session settings, and a version number for every table the query reads.
-2. When a commit changes a table, the change stream raises that table's version, so older results for it are never served again. They expire after 10 minutes.
-3. The proxy reads the versions before it runs a miss, so a result that races a commit is stored under the old version and is never served.
+2. When a commit changes a table, valkey-pg raises that table's version, so older cached results for it are no longer used. They expire after 10 minutes.
+3. The proxy reads the versions before it runs a miss. If a commit lands while the miss is running, the result is stored under the old version and isn't used.
 4. A table's version changes at most once per window (2 s by default), so busy tables stay cacheable. A result can lag a commit by the window plus the change-stream delay (28 ms p99 measured). `--max-staleness 0` turns the window off.
 5. A connection that writes through valkey-pg reads from the primary until the change stream has passed that write, so it sees its own writes, even those made by triggers. Writes sent straight to the primary are not tracked.
 6. When many sessions miss the same query at once, it runs once on the primary.
@@ -129,7 +129,7 @@ valkey-pg caches single SELECT statements outside transactions, including joins,
 - `now()`, `random()` and user-defined functions
 - views, partitioned tables, tables with row-level security, temporary tables, and results over 1 MiB
 
-Known gaps:
+Known limitations:
 - Changes are tracked per table, so one write drops every cached lookup on that table.
 - If the change stream falls behind without going silent, for example on a very large transaction, results can be older than the window.
 - A `REVOKE` can take up to 10 minutes to reach cached results.
@@ -144,14 +144,13 @@ Known gaps:
 | schema `valkey_pg` and event trigger `valkey_pg_ddl` | dropped once no other replica uses them |
 | one rule on the primary's security group | deleted |
 
-The DDL trigger swallows its own errors, so it can never fail your DDL. A table without a primary key or other replica identity is never published, because UPDATE and DELETE on it would then fail.
+The DDL trigger catches its own errors, so a problem in it can't make your DDL fail. A table without a primary key or other replica identity is never published, because UPDATE and DELETE on it would then fail.
 
-Tests cover all of this ([details](docs/testing.md)):
+Testing ([details](docs/testing.md)):
 - A randomized test compares cached answers with Postgres while writers run. Every run, locally and on Aurora, found 0 mismatches.
 - 35 integration tests, including read-your-writes through triggers, a killed change stream, and a role without superuser.
 - 30 driver cases across 11 drivers that return byte-identical results.
 - Unit tests, fuzzing, and code and security reviews that found more than 40 bugs, all fixed.
-
 
 ## Where it wins and where it loses
 
